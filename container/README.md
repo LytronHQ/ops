@@ -43,12 +43,16 @@ healthy, writes into `--env-file`.
 
 ## What it does
 
+Before anything is stopped, it checks that the compose file really changes with
+`--version-var`, and that the current version looks like one.
+
 1. **Stops the service.** A database writing while it is copied — SQLite with a
    WAL above all — gives a copy you cannot roll back to. A short, deliberate
    outage is the price of a consistent one.
 2. **Snapshots the data directory** to `--snapshots`, and checks the snapshot
    holds `--expect` and is at least `--min-snapshot-bytes`: `tar` succeeds on an
-   empty directory, so success alone is not evidence. A bad snapshot stops here,
+   empty directory, so success alone is not evidence. The archive is also listed
+   to the end, so a truncated one is caught now. A bad snapshot stops here,
    and the service is **started again** on the version it was on.
 3. **Starts the new version**, then checks it is on the **same storage** it was
    snapshotted from. A missing compose variable — a bind path — silently falls
@@ -58,7 +62,8 @@ healthy, writes into `--env-file`.
    apart. With `--app pocketbase` and credentials, it also logs in as a
    superuser — which reads the database — and can read a record of
    `--health-collection`.
-5. **Rolls back** if it did not start, or is not healthy: stops it, restores
+5. **Rolls back** if it did not start, exited, is not healthy, or the script is
+   interrupted (signal, dropped SSH session): stops it, restores
    the snapshot over the data, starts the previous version, checks it. The data
    rolls back with the image because an application that migrates its data on
    start leaves it unreadable to the old version.
@@ -109,7 +114,10 @@ start of a version "migrates" the data, so a rollback that restores only the
 image is caught — and a health stub: a healthy upgrade; a version that starts,
 migrates and is unhealthy, rolled back with the data exactly as before; one that
 fails to start; a snapshot without the expected file, with the service started
-again; a move to other storage; PocketBase's login with a quoted password that
+again; a move to other storage; a version that exits after starting; a truncated or
+failed snapshot; env files with comments or no final newline; another service's
+snapshots in the same directory; a wrong `--version-var`; env-file values never
+in `env`'s arguments; an interrupted run; PocketBase's login with a quoted password that
 never appears in `curl`'s arguments; snapshot pruning; bad input.
 
 Verified on a VM against real PocketBase: 0.39.11 → 0.40.4 with a record
