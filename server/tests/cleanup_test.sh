@@ -22,7 +22,8 @@
 #   8. rotated-logs takes only names logrotate gives, never a database's
 #      binary logs; neither a symlink on the way to a category nor a newline
 #      in a name leads a delete elsewhere; a file that would not go is named
-#      and fails the run (LytronHQ/ops#123)
+#      and fails the run, a directory too; "." in PATH, with which find
+#      refuses to delete, changes nothing (LytronHQ/ops#123)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -297,5 +298,24 @@ bad "is not a number of days"  --root "$R" --older-than week
 bad "a size like 500M"         --root "$R" --journal-max lots
 bad "unknown argument"         --root "$R" --bogus
 bad "unknown category 'podman'" --root "$R" --include podman
+
+if [ "$(id -u)" != 0 ]; then
+  echo "== an old directory that cannot be removed fails the run =="
+  E="$W/ro"; mkdir -p "$E/tmp/d/empty"; mk "$E/tmp/old" 10; chmod 555 "$E/tmp/d"; rc=0
+  bash "$SCRIPT" cleanup --root "$E" --only temp --older-than 0 --apply >"$W/out" 2>&1 || rc=$?
+  chmod 755 "$E/tmp/d"
+  [ "$rc" = 1 ] || fail "a directory left behind exited $rc"
+  grep -q "failed to remove.*empty" "$W/out" || fail "the directory was not named: $(cat "$W/out")"
+fi
+
+echo "== a PATH with the current directory in it does not stop the deleting =="
+for bad in ".:$PATH" "$PATH:" ":$PATH" "bin:$PATH"; do
+  mk "$W/path/tmp/old" 10
+  bash "$SCRIPT" cleanup --root "$W/path" --only temp --older-than 0 --apply >/dev/null 2>&1 || true
+  [ ! -e "$W/path/tmp/old" ] || fail "sanity: temp was not cleaned"
+  mk "$W/path/tmp/old" 10
+  PATH="$bad" bash "$SCRIPT" cleanup --root "$W/path" --only temp --older-than 0 --apply >/dev/null 2>&1 || fail "exit $? with PATH=$bad"
+  [ ! -e "$W/path/tmp/old" ] || fail "nothing was deleted with PATH=$bad"
+done
 
 echo "PASS"

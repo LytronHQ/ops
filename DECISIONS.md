@@ -38,6 +38,13 @@ delete elsewhere.
   password login whenever it is unsure. Its StrictModes check is stricter than
   Debian's sshd (which tolerates a private group), because a wrong "no" only
   leaves passwords on. `PermitRootLogin` is tightened only from `yes`.
+- The same goes for what cannot be known from the host: which address the
+  operator comes from, or what an `AuthorizedKeysCommand` returns. A host that
+  relies on those keeps its passwords and exits 1, which is a nuisance; the
+  first version assumed the best there and still locked people out in review.
+  Key options are a list of harmless ones, so an unknown one counts as a no.
+- `PATH` loses its relative entries instead of being fixed: a fixed one would
+  hide the tools `inventory` looks for, and the tests' stubs.
 - `server.sh cleanup` starts `find` at a directory no user can replace and
   deletes with `-execdir`. `rotated-logs` lists the names logrotate gives instead
   of excluding known databases: the next database's names are not known.

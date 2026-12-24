@@ -100,15 +100,27 @@ The part worth reading even if you use nothing else here. Each of these was a
 real lockout, found by running the script on a VM rather than by reading it.
 
 - **SSH on another port.** The firewall allows the port sshd actually listens
-  on — from its config, `ListenAddress host:port` included, and from
-  `ssh.socket` — not "port 22".
+  on — from its config, `ListenAddress host:port` included, from `ssh.socket`,
+  and from the sockets of the running sshd, which is where a port on its command
+  line (`SSHD_OPTS="-p 2222"`) shows — not "port 22".
 - **No key yet.** It disables **password** SSH only, and only when the user
   logging in (`--login-user`, default whoever ran sudo) has an authorised key. A server handed over
   as root + password keeps its password login, and the run exits `1` saying why.
 - **A key sshd would not accept.** The same happens when `PubkeyAuthentication`
   is off, `AuthenticationMethods` wants more than a key, or the key file or a
   directory above it, up to the home, is writable by others or owned by someone
-  else — sshd's `StrictModes` ignores the key then, without telling you.
+  else — sshd's `StrictModes` ignores the key then, without telling you. Or when
+  that user cannot read the file: a key put there with `sudo` often belongs to
+  root with mode 600, and sshd reads it as the user.
+- **A user sshd turns away.** root with `PermitRootLogin no`, `DenyUsers`,
+  `AllowGroups` and the like, a `ForceCommand`, an account with no login shell.
+- **A line that is no login key.** Only a key `ssh-keygen` can read counts, and
+  not one with `command=` (what cloud images give root), `from=`,
+  `cert-authority` or an option it does not know.
+- **What cannot be told from here.** Keys from an `AuthorizedKeysCommand`,
+  `user@host` patterns, and `Match` blocks that decide by address or port how
+  this user logs in: passwords stay, and the run names the reason. If you know
+  better, turn them off yourself.
 - **Something else re-enabling passwords.** sshd keeps the first value it reads,
   so a drop-in that sorts earlier silently wins. After reloading, it asks sshd
   for the effective setting, and if passwords are still on it names the file

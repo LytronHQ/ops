@@ -21,6 +21,18 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
+# PATH without its empty and relative entries. Each of those means "wherever
+# this was started", which root should not run programs from, and GNU find
+# refuses -execdir with one: cleanup deleted nothing and exited 0
+# (LytronHQ/ops#123). sbin is added because `su` leaves it out.
+clean_path=""
+IFS=: read -r -a dirs <<<"${PATH:-}"
+for d in "${dirs[@]}" /usr/sbin /usr/bin /sbin /bin; do
+  case "$d:$clean_path:" in /*:*":$d:"*|[!/]*|:*) ;; *) clean_path+=":$d" ;; esac
+done
+export PATH="${clean_path#:}"
+unset clean_path dirs d
+
 # ============================================================================
 # server.sh harden
 # ============================================================================
@@ -61,8 +73,9 @@ be able to cut off the person running it was found by running it, not by
 reading it, and each now has a check:
   * the firewall allows the port sshd ACTUALLY listens on, not "port 22"
   * password SSH is only disabled when the person running this has a key that
-    sshd will accept: key login on, enough by itself, and the key's file and
-    directories not writable by anyone else (StrictModes)
+    sshd will accept: key login on and enough by itself, the account not turned
+    away, the key a valid one without a forced command, and its file readable
+    by that user and not writable by anyone else. If in doubt, passwords stay
   * the sshd drop-in is validated with `sshd -t` and, if that fails, the one
     that was there before is put back; the service is RELOADED, not restarted,
     so this session survives
@@ -72,6 +85,8 @@ HELP_END
 }
 
 action_harden() {
+# ufw translates its output, and this reads it.
+export LC_ALL=C
 
 say()  { echo "==> [harden] $*"; }
 die()  { echo "!! [harden] $*" >&2; exit 1; }
@@ -190,18 +205,24 @@ done
 # who invoked it.
 operator="${login_user:-${SUDO_USER:-$(id -un)}}"
 getent passwd "$operator" >/dev/null || die "--login-user: no such user '$operator'"
-sshd_as() { sshd -T -C "user=$operator,host=localhost,addr=127.0.0.1" 2>/dev/null; }
+# What sshd does for a login by nobody in particular, and for the operator's.
+# Every -C field is given: with a `Match LocalPort` or `LocalAddress` block,
+# sshd -T refuses to answer without the port and address.
+sshd_any() { sshd -T -C "user=ops-nobody,host=invalid,addr=0.0.0.0,laddr=0.0.0.0,lport=1"; }
+sshd_as() { sshd -T -C "user=$operator,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=${ssh_port:-22}"; }
 
 # Whether a password gets anyone in, in the global settings or the operator's.
 # keyboard-interactive counts: through PAM it asks for the same password.
 password_login() {
   local eff
-  eff="$({ sshd -T; sshd_as; } 2>/dev/null | awk '$1 == "passwordauthentication" || $1 == "kbdinteractiveauthentication" {print $2}' | sort -u || true)"
+  eff="$({ sshd_any; sshd_as; } 2>/dev/null | awk '$1 == "passwordauthentication" || $1 == "kbdinteractiveauthentication" {print $2}' | sort -u || true)"
   [ "$eff" != no ]
 }
-# One setting as sshd will apply it: to every login, or to the operator's.
-sshd_global() { sshd -T 2>/dev/null | awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print }'; }
-sshd_operator() { sshd_as | awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print }'; }
+# One setting, from the output of the two above ($eff: the operator's).
+setting() { awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print }'; }
+sshd_global() { sshd_any 2>/dev/null | setting "$1"; }
+eff=""
+effective() { setting "$1" <<<"$eff"; }
 
 # sshd's StrictModes: it ignores a key when the file, or a directory from there
 # up to the home, belongs to someone else or is writable by group or others.
@@ -221,70 +242,227 @@ strictmodes_problem() { # file home uid
   done
 }
 
-# Whether the operator can log in with a key once passwords are off. Having one
-# in the file is not enough: sshd must accept keys at all, accept a key alone,
-# and not refuse the file. Says why not in $why.
-why=""
+# sshd opens the key file as the user, not as root: a key an admin put there
+# with sudo, 600 and owned by root, is no key. Prints what is in the way. From
+# the modes, not by trying, because root cannot always become that user.
+unreadable_by_operator() { # path uid
+  local p st owner group mode bits need=4 verb="read"
+  [ "$2" != 0 ] || return 0
+  p="$1"
+  while :; do
+    st="$(stat -L -c '%u %g %a' -- "$p")" || { echo "$p cannot be read"; return 0; }
+    read -r owner group mode <<<"$st"
+    if [ "$owner" = "$2" ]; then bits=$((8#$mode >> 6))
+    elif [[ " $operator_gids " == *" $group "* ]]; then bits=$((8#$mode >> 3))
+    else bits=$((8#$mode)); fi
+    if [ $((bits & need)) -eq 0 ]; then
+      echo "'$operator' cannot $verb $p (owner $(stat -L -c '%U, mode %a' -- "$p")), and sshd reads it as that user"; return 0
+    fi
+    [ "$p" != / ] || return 0
+    p="$(dirname -- "$p")"; need=1 verb="enter"
+  done
+}
+
+# sshd's pattern match for one name: only * and ? are special.
+name_matches() { # name pattern
+  local pat="$2"
+  pat="${pat//\\/\\\\}"; pat="${pat//\[/\\[}"; pat="${pat//(/\\(}"
+  # shellcheck disable=SC2053  # a pattern on purpose
+  [[ "$1" == $pat ]]
+}
+
+# Why sshd would turn the operator away whatever key they have; nothing when it
+# would not. user@host patterns depend on where the login comes from, which is
+# not known here: in a Deny list they count, in an Allow list they do not.
+account_problem() { # uid shell
+  local p g ok root_login groups=()
+  root_login="$(effective permitrootlogin)"
+  if [ "$1" = 0 ]; then
+    case "$root_login" in
+      no|forced-commands-only) echo "sshd does not let root log in (PermitRootLogin $root_login)"; return 0 ;;
+    esac
+  fi
+  case "$2" in */nologin|*/false) echo "'$operator' has no login shell ($2)"; return 0 ;; esac
+  [ -x "${2:-/bin/sh}" ] || { echo "the login shell of '$operator' ($2) cannot be run"; return 0; }
+  if [ "$(effective usepam)" != yes ] && [[ "$(getent shadow "$operator" | cut -d: -f2)" == '!'* ]]; then
+    echo "the account '$operator' is locked, and without UsePAM sshd refuses it"; return 0
+  fi
+  p="$(effective forcecommand)"
+  if [ -n "$p" ] && [ "$p" != none ]; then echo "sshd runs a fixed command for '$operator' instead of a shell (ForceCommand $p)"; return 0; fi
+
+  for g in $operator_gids; do groups+=("$(getent group "$g" | cut -d: -f1)"); done
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    if name_matches "$operator" "$p" || name_matches "$operator" "${p%@*}"; then echo "DenyUsers $p covers '$operator'"; return 0; fi
+  done <<<"$(effective denyusers)"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    for g in "${groups[@]}"; do if name_matches "$g" "$p"; then echo "DenyGroups $p covers '$operator'"; return 0; fi; done
+  done <<<"$(effective denygroups)"
+  ok=1
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    [ "$ok" = yes ] || ok=no
+    if name_matches "$operator" "${p%@\*}"; then ok=yes; fi
+  done <<<"$(effective allowusers)"
+  [ "$ok" != no ] || { echo "AllowUsers does not name '$operator' for every address"; return 0; }
+  ok=1
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    [ "$ok" = yes ] || ok=no
+    for g in "${groups[@]}"; do if name_matches "$g" "$p"; then ok=yes; fi; done
+  done <<<"$(effective allowgroups)"
+  [ "$ok" != no ] || echo "AllowGroups names no group of '$operator'"
+}
+
+# Whether one authorized_keys line gets its owner a shell from anywhere; why not
+# in $key_problem. An option not known to be harmless counts against the key:
+# command= (what cloud images put on root's), from=, cert-authority, or a typo,
+# for which sshd drops the line.
+key_problem=""
+usable_key() { # line
+  local line="$1" opts="" type o bits names algs min
+  local with_opts='^(([^[:space:]"]|"([^"\\]|\\.)*")+)[[:space:]]+(.*)$' key_type='^(ssh-|ecdsa-|sk-)[a-z0-9@.-]+$'
+  type="${line%%[[:space:]]*}"
+  if ! [[ "$type" =~ $key_type ]]; then
+    [[ "$line" =~ $with_opts ]] || { key_problem="a line is not a key"; return 1; }
+    opts="${BASH_REMATCH[1]}"; line="${BASH_REMATCH[4]}"; type="${line%%[[:space:]]*}"
+  fi
+  bits="$(ssh-keygen -l -f - <<<"$line" 2>/dev/null)" || { key_problem="a line is not a valid key"; return 1; }
+  bits="${bits%% *}"
+  names="$(sed -E 's/"([^"\\]|\\.)*"//g' <<<"${opts,,}")"
+  while IFS= read -r o; do
+    case "$o" in
+      ''|restrict|pty|no-pty|agent-forwarding|no-agent-forwarding|port-forwarding|no-port-forwarding|x11-forwarding|no-x11-forwarding|user-rc|no-user-rc|environment=|permitopen=|permitlisten=|tunnel=|no-touch-required) ;;
+      expiry-time=)
+        [[ "${opts,,}" =~ expiry-time=\"([0-9]{8}) ]] && [ "${BASH_REMATCH[1]}" -gt "$(date +%Y%m%d)" ] \
+          || { key_problem="a key has expired (expiry-time)"; return 1; } ;;
+      *) key_problem="a key has the option '${o%=}', so it may not give a login shell from everywhere"; return 1 ;;
+    esac
+  done <<<"${names//,/$'\n'}"
+  algs=",$(effective pubkeyacceptedalgorithms)$(effective pubkeyacceptedkeytypes),"   # the second: before OpenSSH 8.5
+  case "$type" in ssh-rsa) o="rsa-sha2-" ;; *) o="$type," ;; esac
+  [[ "$algs" == *",$o"* ]] || { key_problem="sshd does not accept keys of type $type"; return 1; }
+  min="$(effective requiredrsasize)"
+  if [ "$type" = ssh-rsa ] && [ "$bits" -lt "${min:-1024}" ]; then key_problem="an RSA key of $bits bits is too short for sshd"; return 1; fi
+}
+
+# Whether the operator can log in with a key once passwords are off, as far as
+# can be told from here; says why not in $why. "Cannot tell" is a no: a wrong no
+# leaves passwords on, a wrong yes locks the operator out (LytronHQ/ops#122).
+why="" operator_gids=""
 key_login_works() {
-  local entry home uid files f m alone=0 bad
-  if [ "$(sshd_operator pubkeyauthentication)" != yes ]; then
+  local entry home uid files f m alone=0 bad line found lines
+  if ! eff="$(sshd_as 2>/dev/null)"; then
+    why="sshd does not say what applies to '$operator': $(sshd_as 2>&1 >/dev/null | tail -1)"
+    return 1
+  fi
+  entry="$(getent passwd "$operator")"
+  home="$(cut -d: -f6 <<<"$entry")"; uid="$(cut -d: -f3 <<<"$entry")"; operator_gids="$(id -G "$operator")"
+  if [ "$(effective pubkeyauthentication)" != yes ]; then
     why="sshd does not accept keys for '$operator' (PubkeyAuthentication is not yes), so the next login would be refused. Turn it on and run this again."
     return 1
   fi
   # AuthenticationMethods: alternatives by spaces, all of one alternative needed.
   # "publickey,keyboard-interactive" is key + one-time code, and turning off
   # keyboard-interactive would end every login.
-  files="$(sshd_operator authenticationmethods)"
+  files="$(effective authenticationmethods)"
   for m in ${files:-any}; do case "$m" in any|publickey|publickey,publickey) alone=1 ;; esac; done
   if [ "$alone" = 0 ]; then
     why="AuthenticationMethods ($files) wants more than a key from '$operator', so the next login would be refused."
     return 1
   fi
-  entry="$(getent passwd "$operator")"
-  home="$(cut -d: -f6 <<<"$entry")"; uid="$(cut -d: -f3 <<<"$entry")"
+  bad="$(account_problem "$uid" "$(cut -d: -f7 <<<"$entry")")"
+  if [ -n "$bad" ]; then why="$bad, so the next login would be refused. If you log in as another user, pass --login-user <user>."; return 1; fi
+  # All of the above is what applies to a login from 127.0.0.1. Where a block for
+  # certain addresses changes any of it, the answer for the operator is unknown.
+  lines="$(match_settings /etc/ssh/sshd_config 0 0 | awk -v uid="$uid" '
+    $1 == 2 && ($2 ~ /^(pubkeyauthentication|authenticationmethods|allowusers|denyusers|allowgroups|denygroups|authorizedkeysfile|forcecommand|refuseconnection|pubkeyaccepted(algorithms|keytypes))$/ ||
+      ($2 == "permitrootlogin" && uid == 0)) { $1 = $2 = $3 = ""; sub(/^ +/, ""); print }' | paste -sd' ' -)"
+  if [ -n "$lines" ]; then
+    why="a Match block decides by address or port how '$operator' may log in, so whether a key is enough cannot be told from here: $lines"
+    return 1
+  fi
+
   why="'$operator' has no authorised SSH key, so the next login would be refused. Add one (ssh-copy-id) and run this again, or pass --login-user <user> if you log in as a different user who has one."
+  # Keys from a command (LDAP, a CA lookup) cannot be seen from here.
+  f="$(effective authorizedkeyscommand)"
+  if [ -n "$f" ] && [ "$f" != none ]; then
+    why="'$operator' has no authorised SSH key in a file, and whether AuthorizedKeysCommand ($f) gives one cannot be checked here. Add one (ssh-copy-id) and run this again, or pass --login-user <user> with a user who has one."
+  fi
   [ -n "$home" ] || return 1
-  # Keys supplied by a command (LDAP, a CA lookup) cannot be checked from here;
-  # whoever configured that already made sure logins work without passwords.
-  f="$(sshd_operator authorizedkeyscommand)"
-  if [ -n "$f" ] && [ "$f" != none ]; then return 0; fi
   # Ask sshd where it looks rather than assuming ~/.ssh/authorized_keys.
-  files="$(sshd_operator authorizedkeysfile)"
+  files="$(effective authorizedkeysfile)"
   for f in ${files:-.ssh/authorized_keys}; do
-    f="${f//%h/$home}"; f="${f//%u/$operator}"; f="${f//%%/%}"
+    f="${f//%h/$home}"; f="${f//%u/$operator}"; f="${f//%U/$uid}"; f="${f//%%/%}"
     case "$f" in /*) ;; *) f="$home/$f" ;; esac
-    grep -qE '^[^#]*(ssh-|ecdsa-|sk-)' "$f" 2>/dev/null || continue
-    [ "$(sshd_operator strictmodes)" != no ] || return 0
-    bad="$(strictmodes_problem "$f" "$home" "$uid")"
+    { [ -f "$f" ] && [ -r "$f" ]; } || continue
+    found="" key_problem=""
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line#"${line%%[![:space:]]*}"}"; line="${line%$'\r'}"
+      case "$line" in ''|'#'*) continue ;; esac
+      if usable_key "$line"; then found=1; break; fi
+    done < "$f"
+    if [ -z "$found" ]; then
+      [ -z "$key_problem" ] || why="$f has no key that surely lets '$operator' log in: $key_problem. Add one (ssh-copy-id) and run this again."
+      continue
+    fi
+    # Both the path sshd opens and, if it is a link, where that leads.
+    bad="$(unreadable_by_operator "$f" "$uid")"
+    [ -n "$bad" ] || bad="$(unreadable_by_operator "$(realpath -e -- "$f")" "$uid")"
+    if [ -z "$bad" ] && [ "$(effective strictmodes)" != no ]; then bad="$(strictmodes_problem "$f" "$home" "$uid")"; fi
     [ -n "$bad" ] || return 0
     why="sshd will ignore the key of '$operator': $bad. Fix that and run this again."
   done
   return 1
 }
 
-# "file:line" of each Match block line that turns password login on, following
-# Include as sshd does. `sshd -T` answers for one user from one address, so a
-# block for anyone else is invisible to it.
-match_passwords() { # file in-match depth
+# The settings inside Match blocks, following Include as sshd does: one line
+# each, "<1, or 2 when the block depends on address or port> <key> <value>
+# <file>:<line>". `sshd -T` answers for one user from one address, so a block
+# for anyone else is invisible to it.
+match_settings() { # file in-match depth
   local file="$1" in="$2" depth="$3" line n=0 key rest w f
+  local by_address='(^|[[:space:]])(address|host|localaddress|localport|rdomain)([[:space:]=]|$)'
   { [ "$depth" -le 16 ] && [ -r "$file" ]; } || return 0
   while IFS= read -r line || [ -n "$line" ]; do
     n=$((n + 1)); line="${line%$'\r'}"
-    [[ "$line" =~ ^[[:space:]]*([A-Za-z]+)([[:space:]]*=[[:space:]]*|[[:space:]]+)(.*)$ ]] || continue
+    [[ "$line" =~ ^[[:space:]]*([A-Za-z0-9]+)([[:space:]]*=[[:space:]]*|[[:space:]]+)(.*)$ ]] || continue
     key="${BASH_REMATCH[1],,}"; rest="${BASH_REMATCH[3]//\"/}"
     case "$key" in
-      match) in=1 ;;
+      match) if [[ "${rest,,}" =~ $by_address ]]; then in=2; else in=1; fi ;;
       include)
         for w in $rest; do
           case "$w" in '#'*) break ;; /*) ;; *) w="/etc/ssh/$w" ;; esac
-          for f in $w; do if [ -f "$f" ]; then match_passwords "$f" "$in" $((depth + 1)); fi; done
+          for f in $w; do if [ -f "$f" ]; then match_settings "$f" "$in" $((depth + 1)); fi; done
         done ;;
-      passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)
-        read -r w _ <<<"$rest"
-        if [ "$in" = 1 ] && [ "${w,,}" = yes ]; then echo "$file:$n"; fi ;;
+      *) read -r w _ <<<"$rest"
+         if [ "$in" != 0 ]; then echo "$in $key ${w:--} $file:$n"; fi ;;
     esac
   done < "$file"
   return 0
+}
+# "file:line" of each one that turns password login on.
+match_passwords() {
+  match_settings /etc/ssh/sshd_config 0 0 | awk '
+    $2 ~ /^(passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)$/ && tolower($3) == "yes" {
+      $1 = $2 = $3 = ""; sub(/^ +/, ""); print }'
+}
+
+# The ports the running sshd listens on. Not those of its sessions, which hold
+# the ports users forward: they are called "sshd: user@pts/0", the listener
+# "sshd: /usr/sbin/sshd -D [listener] …", or in older versions its plain command.
+running_ssh_ports() {
+  local line addr pid cmd
+  command -v ss >/dev/null || return 0
+  ss -Hltnp 2>/dev/null | { grep -F '"sshd"' || true; } | while IFS= read -r line; do
+    read -r _ _ _ addr _ <<<"$line"
+    for pid in $(grep -oE '"sshd",pid=[0-9]+' <<<"$line" | grep -oE '[0-9]+$'); do
+      cmd="$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" || true)"
+      case "$cmd" in "sshd: "*"[listener]"*) ;; "sshd"*": "*) continue ;; esac
+      echo "${addr##*:}"
+    done
+  done
 }
 
 # Every port sshd listens on. The ufw "OpenSSH" profile means port 22, and a
@@ -292,10 +470,14 @@ match_passwords() { # file in-match depth
 # listenaddress, not port: `ListenAddress 0.0.0.0:2222` leaves "port 22" in
 # sshd -T while nothing listens there, and the firewall blocked 2222
 # (LytronHQ/ops#122). A socket-activated sshd (Ubuntu 24.04+) listens where
-# ssh.socket says, which normally matches its config but is what decides.
+# ssh.socket says, which normally matches its config but is what decides. And a
+# port on its command line (SSHD_OPTS="-p 2222") is in no config at all, so the
+# sockets of the running one count too — in addition: after a reload it may
+# well listen where the config says.
 ssh_ports() {
   {
-    sshd -T 2>/dev/null | awk '
+    running_ssh_ports
+    sshd_any 2>/dev/null | awk '
       $1 == "listenaddress" && $2 ~ /:[0-9]+$/ { sub(/.*:/, "", $2); print $2; n++ }
       $1 == "port" { port[++p] = $2 }
       END { if (!n) for (i = 1; i <= p; i++) print port[i] }'
@@ -314,12 +496,14 @@ ssh_ports() {
 if ! { skipped firewall && skipped fail2ban && skipped ssh; }; then
   command -v sshd >/dev/null || die "sshd is not installed, and firewall, fail2ban and ssh are about it. Nothing was changed."
   [ -d /run/sshd ] || mkdir -m 0755 /run/sshd || die "cannot create /run/sshd, which sshd needs"
-  out="$(sshd -T 2>&1 >/dev/null)" || die "sshd cannot read its own configuration, so what it does is unknown. Nothing was changed. It says: $out"
+  out="$(sshd_any 2>&1 >/dev/null)" || die "sshd cannot read its own configuration, so what it does is unknown. Nothing was changed. It says: $out"
+  read -r ssh_port _ <<<"$(ssh_ports | paste -sd' ' -)"
 fi
 
 say "packages"
-# python3-systemd lets fail2ban read journald, below.
-install_packages ufw unattended-upgrades fail2ban python3-systemd
+# python3-systemd lets fail2ban read journald, below; iproute2 has the ss that
+# says which ports the running sshd listens on.
+install_packages ufw unattended-upgrades fail2ban python3-systemd iproute2
 
 if ! skipped firewall; then
   ports="$(ssh_ports)"
@@ -438,7 +622,17 @@ if ! skipped ssh; then
     } >"$dropin"
     # Validate BEFORE reloading, and undo rather than leave a host that refuses
     # every login. Reload, never restart: a restart would drop this session.
-    if out="$(sshd -t 2>&1)"; then
+    # Then ask again whether a key gets the operator in: with an earlier version's
+    # PermitRootLogin line gone, it may not.
+    if ! out="$(sshd -t 2>&1)"; then
+      rm -f -- "$dropin"
+      restore_dropin
+      warn "SSH: sshd rejected the config, change reverted, auth left untouched: $out"
+    elif ! key_login_works; then
+      rm -f -- "$dropin"
+      restore_dropin
+      warn "SSH: NOT disabling password login, change reverted, auth left untouched — $why"
+    else
       if [ -n "$backup" ]; then rm -f -- "$backup"; backup=""; fi
       # Until sshd reloads, it goes on with the old settings, whatever -T says.
       reloaded=""
@@ -464,15 +658,11 @@ if ! skipped ssh; then
       if [ "$(sshd_global permitrootlogin)" = yes ]; then
         warn "SSH: root login with a password is still allowed — a PermitRootLogin yes read before $dropin overrides it"
       fi
-      blocks="$(match_passwords /etc/ssh/sshd_config 0 0)"
+      blocks="$(match_passwords)"
       if [ -n "$blocks" ]; then
         warn "SSH: password login is STILL ON for some logins — a Match block turns it on, and a Match block overrides $dropin:"
         sed 's/^/     /' <<<"$blocks" >&2
       fi
-    else
-      rm -f -- "$dropin"
-      restore_dropin
-      warn "SSH: sshd rejected the config, change reverted, auth left untouched: $out"
     fi
   fi
 fi
@@ -493,7 +683,7 @@ summary() {
   fi
   echo "updates    unattended-upgrades $(systemctl is-active unattended-upgrades 2>/dev/null || true)"
   echo "fail2ban   $(systemctl is-active fail2ban 2>/dev/null || true)"
-  blocks="$(match_passwords /etc/ssh/sshd_config 0 0 | paste -sd' ' -)"
+  blocks="$(match_passwords | paste -sd' ' -)"
   if password_login; then pw=ON; elif [ -n "$blocks" ]; then pw="ON for some logins (Match block: $blocks)"; fi
   if [ "$pw" = off ] && [ "${reloaded:-yes}" != yes ]; then pw="off in the config, but sshd has not reloaded it"; fi
   echo "ssh        password login $pw"
@@ -756,9 +946,10 @@ clean_temp() {
   # it stayed behind. Listed by device and inode, not by name: a newline in a
   # name made two paths of one, and rmdir acted on the second, outside /tmp
   # (LytronHQ/ops#123). find walks again, deepest first, and rmdir runs inside
-  # the directory it is in, on ./name; it only ever removes an empty one.
+  # the directory it is in, on ./name; it only ever removes an empty one, and
+  # says when that fails. A mount point, or one filled meanwhile, is left alone.
   # The list is an unlinked file: in /tmp, --older-than 0 would delete it.
-  local d list rc=0
+  local d list rc=0 out
   list="$(mktemp)" || return 1
   { rm -f -- "$list"
     for d in tmp var/tmp; do
@@ -769,8 +960,10 @@ clean_temp() {
     delete_with temp_files || rc=1
     for d in tmp var/tmp; do
       plain_dir "$d" || continue
-      find "$ROOT/$d" -xdev -mindepth 1 -depth -type d -empty -execdir sh -c \
-        'grep -qxF -- "$(stat -c %d:%i -- "$1")" /proc/self/fd/9 && rmdir -- "$1"' sh {} \; >/dev/null 2>&1 || true
+      out="$(find "$ROOT/$d" -xdev -mindepth 1 -depth -type d -empty -execdir sh -c \
+        'grep -qxF -- "$(stat -c %d:%i -- "$1")" /proc/self/fd/9 && ! mountpoint -q -- "$1" || exit 0
+         e="$(rmdir -- "$1" 2>&1)" || [ ! -d "$1" ] || [ -n "$(ls -A -- "$1")" ] || echo "$PWD: $e"' sh {} \; 2>/dev/null || true)"
+      [ -z "$out" ] || { echo "$out"; rc=1; }
     done
   } 9<>"$list"
   return "$rc"
