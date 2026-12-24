@@ -43,7 +43,9 @@ function Invoke-Cleanup {
   $out = & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script cleanup @args 2> $err
   $code = $LASTEXITCODE
   $ErrorActionPreference = $old
-  return @{ Code = $code; Out = @($out); Err = ((Get-Content -LiteralPath $err -ErrorAction SilentlyContinue) -join "`n") }
+  # 5.1 wraps a child's stderr at the console width, in the middle of a message.
+  $said = (Get-Content -LiteralPath $err -ErrorAction SilentlyContinue) -join ' ' -replace '\s+', ' '
+  return @{ Code = $code; Out = @($out); Err = $said }
 }
 function New-File([string] $path, [int] $size, [int] $daysOld) {
   New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
