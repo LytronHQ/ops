@@ -34,7 +34,7 @@ SCRIPT="$HERE/../server.sh"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 if [ "${1:-}" != --inside ]; then
-  for t in sshd ssh-keygen apt-config unshare ss; do
+  for t in sshd ssh-keygen apt-config unshare ss ip; do
     PATH="$PATH:/usr/sbin" command -v "$t" >/dev/null || { echo "needs $t"; exit 77; }
   done
   # -n: the listening sockets of this machine's own sshd are not the test's.
@@ -260,7 +260,22 @@ conf 'PubkeyAcceptedAlgorithms rsa-sha2-512'
 harden; kept_passwords; says "ssh-ed25519"
 
 case_ "one usable key among others is enough"
-printf '%s\n' "# keys" "" "command=\"true\" $KEY" "  no-agent-forwarding,environment=\"A=b c\",expiry-time=\"29991231\" $KEY" > "$AK"
+ssh-keygen -q -t ed25519 -N '' -f "$W/key2"
+printf '%s\n' "# keys" "" "command=\"true\" $(cat "$W/key2.pub")" "  no-agent-forwarding,environment=\"A=b c\",expiry-time=\"29991231\" $KEY" > "$AK"
+harden; hardened
+
+# sshd goes by the first line that has the key, so a plain copy further down
+# does not undo a forced command.
+case_ "the same key after a forced command is not a login"
+printf '%s\n' "command=\"true\" $KEY" "$KEY" > "$AK"
+harden; kept_passwords; says "command"
+
+case_ "the same key in a second file after a forced command is not a login"
+printf '%s\n' "command=\"true\" $KEY" > "$AK"; echo "$KEY" > "$W/home/op/.ssh/authorized_keys2"; chmod 644 "$W/home/op/.ssh/authorized_keys2"
+harden; rm "$W/home/op/.ssh/authorized_keys2"; kept_passwords
+
+case_ "a forced command after the plain key changes nothing"
+printf '%s\n' "$KEY" "command=\"true\" $KEY" > "$AK"
 harden; hardened
 
 case_ "AuthorizedKeysCommand alone is not proof of a key"
@@ -283,6 +298,19 @@ for _ in $(seq 50); do ss -Hltn | grep -q ':2222 ' && break; sleep 0.1; done
 harden --skip updates,ssh; kill "$sshd_pid"
 grep -qx 'allow 2222/tcp' "$W/st/ufw.calls" || fail "$CASE: $(cat "$W/st/ufw.calls")"
 grep -q '^port .*2222' /etc/fail2ban/jail.d/hardening.local || fail "$CASE: fail2ban does not watch it"
+
+case_ "a port on loopback only is not opened"
+ip link set lo up
+"$(command -v sshd)" -D -p 2299 -o ListenAddress=127.0.0.1 2>/dev/null & sshd_pid=$!
+for _ in $(seq 50); do ss -Hltn | grep -q ':2299 ' && break; sleep 0.1; done
+ss -Hltn | grep -q '127.0.0.1:2299 ' || fail "$CASE: the second sshd is not listening"
+harden --skip updates,ssh; kill "$sshd_pid"
+grep -q '2299' "$W/st/ufw.calls" && fail "$CASE: $(cat "$W/st/ufw.calls")"
+
+case_ "passwords turned on by sshd's command line are reported"
+"$(command -v sshd)" -D -p 2222 -o PasswordAuthentication=yes 2>/dev/null & sshd_pid=$!
+for _ in $(seq 50); do ss -Hltn | grep -q ':2222 ' && break; sleep 0.1; done
+harden; kill "$sshd_pid"; fails; says "password login is STILL ON"; says "ssh        password login ON"
 
 case_ "ufw is understood in another language"
 : > "$W/st/german"

@@ -216,7 +216,7 @@ sshd_as() { sshd -T -C "user=$operator,host=localhost,addr=127.0.0.1,laddr=127.0
 password_login() {
   local eff
   eff="$({ sshd_any; sshd_as; } 2>/dev/null | awk '$1 == "passwordauthentication" || $1 == "kbdinteractiveauthentication" {print $2}' | sort -u || true)"
-  [ "$eff" != no ]
+  [ "$eff" != no ] || sshd_cli_passwords
 }
 # One setting, from the output of the two above ($eff: the operator's).
 setting() { awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print }'; }
@@ -321,7 +321,7 @@ account_problem() { # uid shell
 # for which sshd drops the line.
 key_problem=""
 usable_key() { # line
-  local line="$1" opts="" type o bits names algs min
+  local line="$1" opts="" type o bits names algs min blob
   local with_opts='^(([^[:space:]"]|"([^"\\]|\\.)*")+)[[:space:]]+(.*)$' key_type='^(ssh-|ecdsa-|sk-)[a-z0-9@.-]+$'
   type="${line%%[[:space:]]*}"
   if ! [[ "$type" =~ $key_type ]]; then
@@ -331,6 +331,11 @@ usable_key() { # line
   bits="$(ssh-keygen -l -f - <<<"$line" 2>/dev/null)" || { key_problem="a line is not a valid key"; return 1; }
   bits="${bits%% *}"
   names="$(sed -E 's/"([^"\\]|\\.)*"//g' <<<"${opts,,}")"
+  # sshd goes by the first line that has the key, so after a forced command the
+  # same key without one still runs that command.
+  read -r _ blob _ <<<"$line"
+  case ",$names," in *,command=,*) forced_keys+="$blob " ;; esac
+  case "$forced_keys" in *" $blob "*) key_problem="a key has the option 'command' where sshd reads it first, so it does not give a login shell"; return 1 ;; esac
   while IFS= read -r o; do
     case "$o" in
       ''|restrict|pty|no-pty|agent-forwarding|no-agent-forwarding|port-forwarding|no-port-forwarding|x11-forwarding|no-x11-forwarding|user-rc|no-user-rc|environment=|permitopen=|permitlisten=|tunnel=|no-touch-required) ;;
@@ -350,7 +355,7 @@ usable_key() { # line
 # Whether the operator can log in with a key once passwords are off, as far as
 # can be told from here; says why not in $why. "Cannot tell" is a no: a wrong no
 # leaves passwords on, a wrong yes locks the operator out (LytronHQ/ops#122).
-why="" operator_gids=""
+why="" operator_gids="" forced_keys=" "
 key_login_works() {
   local entry home uid files f m alone=0 bad line found lines
   if ! eff="$(sshd_as 2>/dev/null)"; then
@@ -391,6 +396,7 @@ key_login_works() {
     why="'$operator' has no authorised SSH key in a file, and whether AuthorizedKeysCommand ($f) gives one cannot be checked here. Add one (ssh-copy-id) and run this again, or pass --login-user <user> with a user who has one."
   fi
   [ -n "$home" ] || return 1
+  forced_keys=" "
   # Ask sshd where it looks rather than assuming ~/.ssh/authorized_keys.
   files="$(effective authorizedkeysfile)"
   for f in ${files:-.ssh/authorized_keys}; do
@@ -449,20 +455,39 @@ match_passwords() {
       $1 = $2 = $3 = ""; sub(/^ +/, ""); print }'
 }
 
-# The ports the running sshd listens on. Not those of its sessions, which hold
-# the ports users forward: they are called "sshd: user@pts/0", the listener
-# "sshd: /usr/sbin/sshd -D [listener] …", or in older versions its plain command.
-running_ssh_ports() {
+# The listening sockets of the running sshd, as "pid address:port". Only root's:
+# anyone can run an sshd of their own on a high port, and it is not this host's.
+# Not the sessions, which hold the ports users forward: they are called
+# "sshd: user@pts/0", the listener "sshd: /usr/sbin/sshd -D [listener] …", or in
+# older versions its plain command.
+sshd_listeners() {
   local line addr pid cmd
   command -v ss >/dev/null || return 0
   ss -Hltnp 2>/dev/null | { grep -F '"sshd"' || true; } | while IFS= read -r line; do
     read -r _ _ _ addr _ <<<"$line"
     for pid in $(grep -oE '"sshd",pid=[0-9]+' <<<"$line" | grep -oE '[0-9]+$'); do
+      [ "$(stat -c %u "/proc/$pid" 2>/dev/null)" = 0 ] || continue
       cmd="$(tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" || true)"
       case "$cmd" in "sshd: "*"[listener]"*) ;; "sshd"*": "*) continue ;; esac
-      echo "${addr##*:}"
+      echo "$pid $addr"
     done
   done
+}
+
+# Loopback is left out: nobody outside reaches it, so it needs no hole.
+running_ssh_ports() {
+  sshd_listeners | awk '$2 !~ /^(127\.|\[::1\]|\[::ffff:127\.)/ { sub(/.*:/, "", $2); print $2 }'
+}
+
+# Whether sshd was started with an option that turns passwords on. It beats
+# every file, and sshd -T knows nothing about it.
+sshd_cli_passwords() {
+  local pid
+  for pid in $(sshd_listeners | awk '{print $1}' | sort -u); do
+    tr '\0' ' ' 2>/dev/null <"/proc/$pid/cmdline" \
+      | grep -qiE -- '-o ?"?(PasswordAuthentication|KbdInteractiveAuthentication|ChallengeResponseAuthentication)[= ]+yes' && return 0
+  done
+  return 1
 }
 
 # Every port sshd listens on. The ufw "OpenSSH" profile means port 22, and a
@@ -651,7 +676,7 @@ if ! skipped ssh; then
       # that says "yes" wins, and writing ours changed nothing. Check what sshd
       # will actually do instead of trusting that the file was written.
       if password_login; then
-        warn "SSH: password login is STILL ON — a setting read before $dropin overrides it. sshd keeps the first value it finds; look at:"
+        warn "SSH: password login is STILL ON — a setting read before $dropin, or an -o option on sshd's command line, overrides it. sshd keeps the first value it finds; look at:"
         grep -lsiE '^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication)[[:space:]]+yes' \
           /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf | sed 's/^/     /' >&2 || true
       fi
