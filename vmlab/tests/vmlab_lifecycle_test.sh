@@ -41,7 +41,7 @@ case "$1" in
           printf '%s\nshut off\n' "$(sed -n "s|.*<source file='\(.*qcow2\)'/>.*|\1|p" <<<"$xml")" > "$D/$n" ;;
   start) sed -i '2s/.*/running/' "$D/$2" ;;
   destroy|shutdown) sed -i '2s/.*/shut off/' "$D/$2" ;;
-  undefine) [ -e "$HOME/no-undefine" ] && exit 1; rm "$D/$2" ;;
+  undefine) [ -e "$HOME/drop-on-undefine" ] && { touch "$HOME/unreachable"; exit 1; }; [ -e "$HOME/no-undefine" ] && exit 1; rm "$D/$2" ;;
 esac
 V
 # qemu-img writes the backing file into the overlay, so tests can read it.
@@ -61,7 +61,7 @@ printf '#!/bin/sh\nexit 0\n' > "$W/bin/sleep"
 chmod +x "$W/bin"/*
 LAB="$W/lab"
 run() { PATH="$W/bin:$PATH" HOME="$W" XDG_CACHE_HOME="$W/cache" bash "$SCRIPT" "$@" --dir "$LAB" >"$W/out" 2>&1 </dev/null; }
-reset() { rm -rf "$LAB" "$W/dom" "$W/cache" "$W/unreachable" "$W/no-undefine"; mkdir "$W/dom"; }
+reset() { rm -rf "$LAB" "$W/dom" "$W/cache" "$W/unreachable" "$W/no-undefine" "$W/drop-on-undefine"; mkdir "$W/dom"; }
 make() { run create "$@" || { echo "FAIL: create $*: $(cat "$W/out")" >&2; exit 1; }; }
 backing() { cat "$(cat "$LAB/$1.qcow2")"; }
 
@@ -111,6 +111,22 @@ printf '#!/bin/sh\nfor last; do :; done; echo partial > "$last"; exit 1\n' > "$W
 run create --name one
 rm "$W/bin/cp"; make --name one
 check "a partial base image was reused: $(backing vmlab-one)" grep -q ubuntu "$(cat "$LAB/vmlab-one.qcow2")"
+
+echo "== libvirt lost in the middle of destroy =="
+reset; make --name one; touch "$W/drop-on-undefine"
+run destroy --all; rc=$?
+check "a lost connection reported success" [ "$rc" != 0 ]
+check "disk deleted without knowing the VM is gone" [ -f "$LAB/vmlab-one.qcow2" ]
+
+echo "== a --dir with glob characters =="
+reset; LAB="$W/lab[1]"; make --name one; make --name two
+run destroy --name two
+check "base deleted while vmlab-one uses it" eval 'compgen -G "$W/lab\[1\]/base-*.img" >/dev/null'
+
+echo "== a lab made with a trailing slash by the previous version =="
+reset; LAB="$W/lab"; make --name one; sed -i "1s|$LAB/|$LAB//|" "$W/dom/vmlab-one"
+run destroy --all
+check "its VM is no longer managed" [ ! -e "$W/dom/vmlab-one" ]
 
 [ "$FAILED" = 0 ] || exit 1
 echo PASS

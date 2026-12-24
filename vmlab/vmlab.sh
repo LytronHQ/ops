@@ -120,7 +120,8 @@ lab_private() {
 CONN="qemu:///system"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/vmlab"
 # One download and one base per image URL. With a single base.img, a second
-# --image was silently ignored and the VM built on the first one.
+# --image was silently ignored and the VM built on the first one. (A cache made
+# before this has another name: the image is downloaded once more.)
 IMAGE_ID="$(printf '%s' "$IMAGE" | sha256sum | cut -c1-12)"
 CACHED="$CACHE/$IMAGE_ID-$(basename "$IMAGE")"
 # Disks live outside $HOME on purpose: a 0750 home directory cannot be traversed
@@ -281,8 +282,11 @@ defined() { v dominfo "$1" >/dev/null 2>&1; }
 ours() { # name
   local out line
   out="$(v domblklist "$1" 2>/dev/null)" || return 1
+  # Older versions wrote `--dir x/` into the domain as x//name.
+  out="$(tr -s / <<<"$out")"
+  local lab; lab="$(tr -s / <<<"$LAB")"
   while IFS= read -r line; do
-    case "$line" in *" $LAB/$1.qcow2"|*" $LAB/$1-seed.iso") return 0 ;; esac
+    case "$line" in *" $lab/$1.qcow2"|*" $lab/$1-seed.iso") return 0 ;; esac
   done <<<"$out"
   return 1
 }
@@ -450,7 +454,9 @@ case "$CMD" in
       v undefine "$n" --nvram >/dev/null 2>&1 || v undefine "$n" >/dev/null 2>&1 || true
       # A VM with snapshots, say, refuses. Deleting its disks then would leave a
       # defined VM with nothing to boot.
-      if defined "$n"; then
+      # Gone only if libvirt answers and does not list it: a failed dominfo also
+      # means a lost connection.
+      if ! left="$(v list --all --name 2>/dev/null)" || grep -qxF "$n" <<<"$left"; then
         log "!! could not remove $n; its disks are kept (see: virsh -c $CONN undefine $n)"
         failed=1
         continue
@@ -462,7 +468,9 @@ case "$CMD" in
     done
     # Every remaining VM's disk is an overlay reading from a base image, so the
     # bases go only when no overlay is left — of any --prefix, not only this one.
-    if ! compgen -G "${LAB:?}/*.qcow2" >/dev/null; then
+    # A glob with the directory quoted: compgen -G read `lab[1]` as a pattern.
+    overlays=("${LAB:?}"/*.qcow2)
+    if [ ! -e "${overlays[0]}" ]; then
       rm -f "${LAB:?}"/base*.img "${LAB:?}"/base*.img.part
       rmdir "$LAB" 2>/dev/null || true
       log "(downloaded images kept in $CACHE so the next 'create' needs no download)"
