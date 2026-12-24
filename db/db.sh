@@ -53,7 +53,9 @@ server's POSIX locks on them; the next outside process to open the database
 then thinks it is the last connection and deletes the WAL and -shm the server
 still has open — writes vanish and queries start failing (#89). So the WAL is
 folded in by PocketBase itself, through its __pbDBOptimize__ cron job
-(wal_checkpoint(TRUNCATE) + optimize), and the bounded vacuum, which can only
+(wal_checkpoint(TRUNCATE) + optimize). PocketBase answers as soon as it has
+started the job, so this run cannot tell when or whether it finished. The
+bounded vacuum, which can only
 run from outside, is skipped and said so. --db and --container are not needed.
 
 Deliberately absent: a recurring full VACUUM, and backup retention — the
@@ -160,7 +162,8 @@ log "checkpoint: asking PocketBase to fold its WAL in (__pbDBOptimize__)"
 code="$(curl -sS --max-time 120 -o /dev/null -w '%{http_code}' -X POST "${URL%/}/api/crons/__pbDBOptimize__" \
   -H @<(printf 'Authorization: %s\n' "$token") || echo 000)"
 case "$code" in
-  200|204) log "  done" ;;
+  # 204 comes before the job runs (PocketBase starts it and returns).
+  200|204) log "  requested: PocketBase runs it in the background and does not report the result" ;;
   *) die "PocketBase's checkpoint job returned HTTP $code" ;;
 esac
 
@@ -172,6 +175,9 @@ else
 if [ -n "$CONTAINER" ]; then
   command -v docker >/dev/null 2>&1 || die "docker not found"
   [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" = true ] || die "container '$CONTAINER' is not running"
+  # sqlite3 creates a missing file, checkpoints the empty database and succeeds:
+  # a typo in --db sent the heartbeat for a database nobody was maintaining (#121).
+  docker exec "$CONTAINER" test -f "$DB" || die "--db: no such file $DB in container '$CONTAINER'"
   sql() { docker exec "$CONTAINER" sqlite3 -cmd ".timeout $BUSY" "$DB" "$1"; }
 else
   command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 not found (or pass --container)"

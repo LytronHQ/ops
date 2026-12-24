@@ -138,6 +138,21 @@ pb --no-backup || fail "--no-backup: $(cat "$W/log")"
 [ "$(tr '\n' ' ' < "$W/order")" = "optimize " ] || fail "--no-backup should still checkpoint, and not back up: $(cat "$W/order")"
 [ "$(wc -l < "$W/beats")" = 1 ] || fail "no heartbeat with --no-backup"
 
+echo "== --container: a missing database is an error, not an empty new one (#121) =="
+# docker exec runs the command here, with the "container" being this machine.
+cat > "$W/bin/docker" <<'D'
+#!/bin/sh
+[ "$1" = inspect ] && { echo true; exit 0; }
+shift 2; exec "$@"
+D
+chmod +x "$W/bin/docker"; rm -f "$W/beats"
+run --container box --db "$W/typo.db" --heartbeat-url-file "$W/hb" && fail "a missing database in the container passed"
+[ ! -e "$W/typo.db" ] || fail "an empty database was created"
+[ ! -e "$W/beats" ] || fail "a heartbeat was sent for a database that is not there"
+grep -q "no such file" "$W/log" || fail "not said: $(cat "$W/log")"
+make_db "$W/d.db" INCREMENTAL
+run --container box --db "$W/d.db" || fail "--container on a real database: $(cat "$W/log")"
+
 echo "== bad input =="
 bad() { local want="$1" out; shift; out="$(bash "$SCRIPT" "$@" 2>&1)" && fail "accepted: $*"; grep -q -- "$want" <<<"$out" || fail "$*: $out"; }
 bad "unknown action 'vacuum'"        vacuum --db "$W/a.db"
