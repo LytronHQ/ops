@@ -61,7 +61,7 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         try: body = json.loads(self.rfile.read(n))
         except ValueError: return self.reply(400)
-        ok = body == {"identity": "admin@example.com", "password": 'p"ss w0rd!'}
+        ok = body == {"identity": "admin@example.com", "password": 'p"ss #w0rd!'}
         self.reply(200 if ok else 400, b'{"token":"tok123"}' if ok else b"{}")
 HTTPServer(("127.0.0.1", port), H).serve_forever()
 PY
@@ -115,7 +115,7 @@ grep -q "moved during the upgrade" "$W/stderr" || fail "not said: $(cat "$W/stde
 
 echo "== --app pocketbase: login with a quoted password, never in argv =="
 reset 2.0
-printf 'PB_SUPERUSER_EMAIL=admin@example.com\nPB_SUPERUSER_PASSWORD=p"ss w0rd!\n' > "$W/creds"
+printf 'PB_SUPERUSER_EMAIL=admin@example.com\nPB_SUPERUSER_PASSWORD=p"ss #w0rd!\n' > "$W/creds"
 : > "$W/curl.argv"
 run --to 3.0 --app pocketbase --url "http://127.0.0.1:$PORT" --credentials-file "$W/creds" --health-collection notes --min-snapshot-bytes 1 \
   || fail "pocketbase health failed: $(cat "$W/stderr")"
@@ -202,7 +202,7 @@ check "the service was stopped for it" eval '! grep -q " stop " "$FAKE_DOCKER/ca
 
 echo "== env-file secrets stay off command lines =="
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/env.argv"\nexec /usr/bin/env "$@"\n' "$W" > "$W/bin/env"; chmod +x "$W/bin/env"
-reset 1.0; printf 'APPV=1.0\nAPP_SECRET=s3cr3t-value\nUID=1000\n' > "$W/app.env"; : > "$W/env.argv"
+reset 1.0; printf 'APPV=1.0\nAPP_SECRET=s3cr3t-value\nEPOCH_API_KEY=s3cr3t-epoch\nBASHFUL_SECRET=s3cr3t-bash\nUID=1000\n' > "$W/app.env"; : > "$W/env.argv"
 run --to 2.0; check "upgrade with a UID line: $(cat "$W/stderr")" up_on 2.0
 check "a secret reached env's arguments" eval '! grep -q s3cr3t "$W/env.argv"'
 rm "$W/bin/env"

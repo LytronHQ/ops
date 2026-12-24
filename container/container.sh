@@ -181,6 +181,9 @@ read_env() { # file key — the last assignment wins
   done < "$1"
   printf '%s' "$found"
 }
+# The credentials file is not a compose env file: a password may hold " #", so
+# only the surrounding quotes are dropped.
+read_secret() { sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$2=//p" "$1" | tail -1 | tr -d '\r' | sed "s/^[\"']//; s/[\"']$//"; }
 ENVVARS=()
 if [ -n "$ENV_FILE" ]; then
   # `|| [ -n "$line" ]`: read reports failure for a last line with no newline,
@@ -213,7 +216,7 @@ compose() { # version args…
   (
     for _kv in "${ENVVARS[@]}" "$VVAR=$v"; do
       case "${_kv%%=*}" in
-        UID|EUID|PPID|GROUPS|SECONDS|RANDOM|SRANDOM|LINENO|FUNCNAME|DIRSTACK|HISTCMD|SHELLOPTS|BASH*|EPOCH*|_cmd|_env|_kv)
+        UID|EUID|PPID|GROUPS|SECONDS|RANDOM|SRANDOM|LINENO|FUNCNAME|DIRSTACK|HISTCMD|SHELLOPTS|BASHOPTS|BASHPID|BASH|BASH_*|EPOCHSECONDS|EPOCHREALTIME|_cmd|_env|_kv)
           _env+=("$_kv") ;;
         *) export "${_kv?}" ;;
       esac
@@ -239,7 +242,7 @@ health_ok() {
   # not only that the port is open. The password goes to curl on stdin, never
   # its arguments, and is JSON-escaped: printf-built JSON broke on a quote.
   local email pw token
-  email="$(read_env "$CREDS" PB_SUPERUSER_EMAIL)"; pw="$(read_env "$CREDS" PB_SUPERUSER_PASSWORD)"
+  email="$(read_secret "$CREDS" PB_SUPERUSER_EMAIL)"; pw="$(read_secret "$CREDS" PB_SUPERUSER_PASSWORD)"
   [ -n "$email" ] && [ -n "$pw" ] || { log "no PB_SUPERUSER_EMAIL/PASSWORD in $CREDS"; return 1; }
   token="$(printf '{"identity":%s,"password":%s}' "$(json_str "$email")" "$(json_str "$pw")" |
     curl -fsS --max-time 5 "${URL%/}/api/collections/_superusers/auth-with-password" \
@@ -354,7 +357,8 @@ SNAP_BYTES="$(stat -c %s "$SNAP" 2>/dev/null || echo 0)"
 # Listed to the end even without --expect: rollback deletes the live data
 # before unpacking this, so a truncated archive must be found now. In the helper:
 # the archive is root's and 0600, unreadable to a user in the docker group.
-list_snapshot() { in_helper :ro "tar tzf /backup/$(basename "$SNAP")" 2>/dev/null; }
+# gzip -t first: it checks length and CRC, whatever the helper's tar notices.
+list_snapshot() { local f; f="/backup/$(basename "$SNAP")"; in_helper :ro "gzip -t $f && tar tzf $f" 2>/dev/null; }
 if ! listing="$(list_snapshot)"; then
   die "the snapshot cannot be read back; nothing was upgraded."
 fi
