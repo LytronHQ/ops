@@ -447,6 +447,9 @@ is_in() { # value items…
   for item in "$@"; do if [ "$item" = "$want" ]; then return 0; fi; done
   return 1
 }
+# A name given twice was minted twice on a first run.
+dup="$(printf '%s\n' "${TOKENS[@]}" | sort | uniq -d | head -1)"
+[ -z "$dup" ] || die "--token '$dup' is given more than once"
 for r in "${ROTATE[@]}"; do
   is_in "$r" "${TOKENS[@]}" || die "--rotate '$r' is not one of the --token names"
 done
@@ -651,6 +654,7 @@ pbody="$(jq -c --arg n "$POLICY_NAME" '
   . as $old
   | [("require", "exclude", "session_duration", "approval_groups", "approval_required",
       "connection_rules", "isolation_required", "mfa_config",
+      "policy_resolution_account_id",
       "purpose_justification_prompt", "purpose_justification_required",
       (if $old.reusable == true then empty else "precedence" end)) as $k
      | select($old[$k] | . != null and . != false and . != "" and . != [] and . != {})

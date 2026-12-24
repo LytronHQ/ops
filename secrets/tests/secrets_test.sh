@@ -188,7 +188,8 @@ grep -q 'env-wins' "$W/warn.err" && fail "a secret was printed to stderr"
 echo "== output that is not a list of secrets is not shown =="
 printf 'notice: [{"key": "A", "value": "hunter2-in-the-output"}]' > "$W/bws/garbage.json"
 printf '["hunter2-in-the-output"]' > "$W/bws/strings.json"
-for p in garbage strings; do
+printf '[{"key": "A"}]' > "$W/bws/novalue.json"
+for p in garbage strings novalue; do
   run --project "$p" >"$W/g.out" 2>&1 && fail "$p: accepted"
   grep -q 'not a JSON list of secrets' "$W/g.out" || fail "$p: $(cat "$W/g.out")"
   grep -q 'hunter2' "$W/g.out" && fail "$p: the error shows a secret"
@@ -200,6 +201,7 @@ mkdir "$W/outdir"
 bad "is a directory"  --access-token-file "$W/token" --project env --out "$W/outdir"
 [ -z "$(ls -A "$W/outdir")" ] || fail "secrets were left inside the directory: $(ls -A "$W/outdir")"
 bad "does not exist"  --access-token-file "$W/token" --project env --out "$W/nonesuch/prod.env"
+bad "is a directory"  --access-token-file "$W/token" --project env --out "$W/newdir/"
 [ ! -s "$W/bws/argv.log" ] || fail "secrets were read before --out was checked"
 
 echo "PASS"

@@ -136,8 +136,9 @@ the stub recorded and what the script printed.
   with an explicit `exit 0` — otherwise its exit code is whatever the last
   deliberately failing command left behind. It sets `$ErrorActionPreference =
   'Stop'` first: without it `powershell -File`, which CI uses on Windows, carries
-  on past an unknown command. `./run-tests` fails a suite that ends without an
-  exit code (#127).
+  on past an unknown command. `./run-tests` fails a suite that sets no exit
+  code at all (#127); it cannot tell a forgotten `exit` from a passing one once
+  any native command has run, so the explicit `exit 0` is what counts.
 - A suite that does not apply to the platform it is on exits **77** and is
   reported as skipped, never as passed.
 - **Check that it can fail**: break the behaviour it guards and watch it go red.

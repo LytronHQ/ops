@@ -140,6 +140,7 @@ bad() { # expected-message flags… — must fail before any API call
 }
 base=(--hostname x --account-id x --api-token-file "$STATE/api-token")
 bad "is not one of the --token names" "${base[@]}" --token a --rotate b
+bad "given more than once"           "${base[@]}" --token a --token a
 bad "unknown argument '--bogus'"      "${base[@]}" --bogus
 bad "--provider 'aws' is not implemented" "${base[@]}" --provider aws
 out="$(run --provider cloudflare --token ci)" || fail "--provider cloudflare explicitly failed"
@@ -290,8 +291,10 @@ refused door "any_valid_service_token"
 echo "== an update keeps what this script does not manage =="
 extra='"require": [{"geo": {"country_code": "GB"}}], "exclude": [{"ip": {"ip": "192.0.2.0/24"}}], "session_duration": "1h"'
 seed keep "{$extra, \"precedence\": 3, \"approval_required\": false, \"created_at\": \"x\"}"
+extra="$extra, \"policy_resolution_account_id\": \"other-account\""
+seed keep "{$extra, \"precedence\": 3, \"approval_required\": false, \"created_at\": \"x\"}"
 run --hostname keep.test.local --token keep-new >/dev/null || fail "keep: $(cat "$STATE/stderr")"
-policy keep-p0 "assert p.get('require')==[{'geo':{'country_code':'GB'}}] and p.get('exclude')==[{'ip':{'ip':'192.0.2.0/24'}}] and p.get('session_duration')=='1h' and p.get('precedence')==3 and 'created_at' not in p and len(p['include'])==1, p" \
+policy keep-p0 "assert p.get('require')==[{'geo':{'country_code':'GB'}}] and p.get('exclude')==[{'ip':{'ip':'192.0.2.0/24'}}] and p.get('session_duration')=='1h' and p.get('policy_resolution_account_id')=='other-account' and p.get('precedence')==3 and 'created_at' not in p and len(p['include'])==1, p" \
   || fail "an update dropped settings of the policy"
 seed keepr "{$extra, \"precedence\": 3, \"reusable\": true}"
 run --hostname keepr.test.local --token keep-new >/dev/null || fail "keepr: $(cat "$STATE/stderr")"

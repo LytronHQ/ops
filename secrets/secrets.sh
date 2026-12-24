@@ -113,7 +113,7 @@ esac
 # Checked before any secret is read. Given a directory, mv put the file of
 # secrets inside it under a temporary name and the run reported success
 # (LytronHQ/ops#126).
-[ ! -d "$OUT" ] || die "--out: $OUT is a directory, not a file"
+[[ ! -d "$OUT" && "$OUT" != */ ]] || die "--out: $OUT is a directory, not a file"
 [ -z "$OUT" ] || [ -d "$(dirname "$OUT")" ] || die "--out: the directory $(dirname "$OUT") does not exist"
 [[ "$ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || die "--attempts must be a whole number of at least 1"
 [[ "$RETRY_WAIT" =~ ^[0-9]+$ ]] || die "--retry-wait must be a whole number of seconds"
@@ -189,7 +189,7 @@ read_project() ( # project-id -> its JSON on stdout. A subshell, for its own tra
 for id in "${PROJECTS[@]}"; do
   out="$(read_project "$id")"
   # Never show what it returned: it is the secrets.
-  jq -e 'type == "array" and all(.[]; type == "object" and (.key | type) == "string")' >/dev/null 2>&1 <<<"$out" \
+  jq -e 'type == "array" and all(.[]; type == "object" and (.key | type) == "string" and (.value | type) == "string")' >/dev/null 2>&1 <<<"$out" \
     || die "bws returned something that is not a JSON list of secrets for project $id (${#out} characters, not shown: they may be secrets)"
   [ "$(jq 'length' <<<"$out")" -gt 0 ] || die "project $id returned no secrets — wrong project id?"
   # Both documents go in on stdin: as a --argjson value the project's secrets
