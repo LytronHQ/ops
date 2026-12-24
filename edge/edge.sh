@@ -37,8 +37,10 @@ token get through.
   ./edge.sh tunnel --hostname app.example.com --origin http://app:8080 \
     --account-id <id> --api-token-file ~/.config/cloudflare/token
 
-  # then, wherever the connector runs:
-  docker run cloudflare/cloudflared tunnel run --token "$TUNNEL_TOKEN"
+  # with stdout saved to tunnel.env, wherever the connector runs. The token goes
+  # in the environment: as --token it would be in argv, readable through ps.
+  docker run --env-file tunnel.env cloudflare/cloudflared:latest \
+    tunnel --no-autoupdate run
 
 Prints `TUNNEL_TOKEN=<token>` on stdout and nothing else; progress goes to
 stderr. The token lets anyone run a connector for this tunnel: store it as a
@@ -58,11 +60,18 @@ Options — every input is one; nothing is read from the environment:
                            readable by every user through ps
   --zone <name>            the DNS zone (default: found from the hostname)
   --name <name>            the tunnel's name (default: the hostname)
-  --replace-dns            replace a DNS record for the hostname that is not
-                           already this tunnel's. Without it, such a record
-                           stops the run before anything is created
+  --replace-dns            delete the A, AAAA and CNAME records at the hostname
+                           that are not this tunnel's, the only types a CNAME
+                           conflicts with. Without it, such a record stops the
+                           run before anything is created. MX, TXT and other
+                           records are always kept
   --api-base <url>         API base URL (default Cloudflare's; tests use a stub)
   -h, --help               this text
+
+A tunnel can carry several hostnames: run once per hostname with the same
+--name. The tunnel's other ingress rules and settings are kept; only the rule
+for --hostname is added or changed. A tunnel configured by a local YAML file is
+refused, and so is a hostname delegated elsewhere with NS records.
 
 The origin. It is resolved where the connector runs, not here. When the
 connector is a container beside the service, use the service's container
@@ -127,17 +136,48 @@ API_TOKEN="${API_TOKEN%%[[:space:]]}"
 command -v jq >/dev/null || die "missing jq"
 command -v curl >/dev/null || die "missing curl"
 
+# cf_raw METHOD PATH [json] — the reply as it is. The token reaches curl through
+# a file descriptor, never its argv.
+cf_raw() {
+  local method="$1" path="$2" body="${3:-}" args=()
+  # The body goes on stdin: a tunnel's whole configuration can be larger than
+  # one argument may be.
+  [ -z "$body" ] || args=(-H 'Content-Type: application/json' -d @-)
+  curl -sS -X "$method" "$API$path" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$API_TOKEN") "${args[@]}" <<<"$body"
+}
 # cf METHOD PATH [json] — fail loudly on API errors, which come back inside a
-# 200 body as {"success": false, "errors": [...]}. The token reaches curl
-# through a file descriptor, never its argv.
+# 200 body as {"success": false, "errors": [...]}.
 cf() {
-  local method="$1" path="$2" body="${3:-}" out args=()
-  [ -z "$body" ] || args=(-H 'Content-Type: application/json' -d "$body")
-  out="$(curl -sS -X "$method" "$API$path" \
-    -H @<(printf 'Authorization: Bearer %s\n' "$API_TOKEN") "${args[@]}")"
+  local out
+  out="$(cf_raw "$@")"
   jq -e '.success == true' >/dev/null <<<"$out" \
-    || die "Cloudflare API $method $path: $(jq -c '.errors // .' <<<"$out" 2>/dev/null || echo "$out")"
+    || die "Cloudflare API $1 $2: $(jq -c '.errors // .' <<<"$out" 2>/dev/null || echo "$out")"
   echo "$out"
+}
+
+# cf_list PATH — every page of a list, as {"result": [...]}. Only the first page
+# used to be read, so whatever was on the second did not exist: a token there
+# was minted again (LytronHQ/ops#125). Not every endpoint says how many pages
+# there are, so without a total the first page that is not full is the last.
+cf_list() {
+  local path="$1" sep='?' page=1 size=100 all='[]' out more
+  case "$path" in *\?*) sep='&' ;; esac
+  while :; do
+    out="$(cf GET "${path}${sep}page=${page}&per_page=${size}")"
+    all="$(printf '%s\n%s\n' "$all" "$out" | jq -cs '.[0] + (.[1].result // [])')"
+    more="$(jq -r --argjson page "$page" --argjson size "$size" '
+      (.result_info // {}) as $i | (.result // [] | length) as $n
+      | if $n == 0 then false
+        elif ($i.total_pages // 0) > 0 then $page < $i.total_pages
+        elif ($i.total_count // 0) > 0 then $page * ($i.per_page // $size) < $i.total_count
+        else $n >= $size end' <<<"$out")"
+    [ "$more" = true ] || break
+    page=$((page + 1))
+    # An endpoint that ignored "page" would otherwise be read for ever.
+    [ "$page" -le 1000 ] || die "Cloudflare API GET $path: more than 1000 pages"
+  done
+  jq -c '{result: .}' <<<"$all"
 }
 uri() { jq -rn --arg s "$1" '$s | @uri'; }
 
@@ -164,14 +204,72 @@ log "· zone $ZONE"
 
 # --- the tunnel, found by name ----------------------------------------------------
 # is_deleted=false: a deleted tunnel keeps its name and would shadow the lookup.
-TUNNEL_ID="$(cf GET "/accounts/${ACCOUNT_ID}/cfd_tunnel?name=$(uri "$NAME")&is_deleted=false" \
-  | jq -r '.result[0].id // empty')"
+TUNNEL="$(cf GET "/accounts/${ACCOUNT_ID}/cfd_tunnel?name=$(uri "$NAME")&is_deleted=false")"
+TUNNEL_ID="$(jq -r '.result[0].id // empty' <<<"$TUNNEL")"
+
+# --- the tunnel's configuration, read BEFORE anything is changed ------------------
+# The API only replaces a configuration whole. Writing one with just this
+# hostname in it took every other hostname on the tunnel offline
+# (LytronHQ/ops#125), so what is there is read first and merged into.
+CONFIG='{}'
+if [ -n "$TUNNEL_ID" ]; then
+  LOCAL="tunnel $NAME ($TUNNEL_ID) is configured by a YAML file where it runs, which this would override. Nothing was changed. Add the hostname to that file, or pass another --name."
+  [ "$(jq -r '.result[0].config_src // empty' <<<"$TUNNEL")" != local ] || die "$LOCAL"
+  RAW="$(cf_raw GET "/accounts/${ACCOUNT_ID}/cfd_tunnel/${TUNNEL_ID}/configurations")"
+  if jq -e '.success == true' >/dev/null 2>&1 <<<"$RAW"; then
+    [ "$(jq -r '.result | objects | .source // empty' <<<"$RAW")" != local ] || die "$LOCAL"
+    CONFIG="$(jq -c '(.result | objects | .config) // {}' <<<"$RAW")"
+    [ -n "$CONFIG" ] || CONFIG='{}'
+  # The tunnel was found just above, so "not found" can only be about its
+  # configuration: a run that died between creating the tunnel and configuring it.
+  elif ! jq -e '[.errors[]?.message // "" | test("not found"; "i")] | any' >/dev/null 2>&1 <<<"$RAW"; then
+    die "could not read the configuration of tunnel $NAME: $(jq -c '.errors // .' <<<"$RAW" 2>/dev/null || echo "$RAW"). Nothing was changed."
+  fi
+fi
+
+# This hostname's rule, changed in place or added. Rules match top down, so it
+# must come before the first one that would catch the hostname anyway: a wildcard
+# or the catch-all. A rule with a path is a separate route and is left alone. The
+# catch-all 404 is required: a configuration without one is rejected.
+# warp-routing is read-only in the API.
+NEW_CONFIG="$(jq -c --arg h "$HOSTNAME_" --arg o "$ORIGIN" '
+  def pathless: (.path // "") == "";
+  def host: (.hostname // "") | ascii_downcase;
+  ($h | ascii_downcase) as $want
+  | def catches: pathless and (host as $r | $r == "" or $r == "*"
+      or (($r | startswith("*.")) and ($want | endswith($r[1:]))));
+  (.ingress // []) as $rules
+  | ([$rules | to_entries[] | select(.value | pathless and host == $want) | .key][0]) as $at
+  | ((if $at == null then {hostname: $h} else $rules[$at] end) + {service: $o}) as $rule
+  | (if $at == null then $rules else $rules[:$at] + $rules[$at + 1:] end) as $rest
+  | ([$rest | to_entries[] | select(.value | catches) | .key][0] // ($rest | length)) as $limit
+  | ([$at // $limit, $limit] | min) as $pos
+  | ($rest[:$pos] + [$rule] + $rest[$pos:]) as $merged
+  | del(."warp-routing")
+  | .ingress = $merged
+      + (if ($merged[-1] | pathless and (host == "" or host == "*")) then [] else [{service: "http_status:404"}] end)
+  ' <<<"$CONFIG")"
+OTHER_RULES="$(jq -r --arg h "$HOSTNAME_" '[.ingress[]? | select((.hostname // "") != "")
+  | select((.hostname | ascii_downcase) != ($h | ascii_downcase) or (.path // "") != "")
+  | .hostname + (if (.path // "") == "" then "" else " (path \(.path))" end)] | join(", ")' <<<"$CONFIG")"
 
 # --- DNS, checked BEFORE anything is created --------------------------------------
 # A record already at this name that is not this tunnel's CNAME is someone's —
 # the original of this script replaced it silently, A records included. Refuse
 # unless told, and refuse before creating a tunnel, so a refusal changes nothing.
-RECORDS="$(cf GET "/zones/${ZONE_ID}/dns_records?name=$(uri "$HOSTNAME_")")"
+#
+# Only A, AAAA and CNAME conflict with the CNAME this creates. --replace-dns used
+# to delete every record at the name, mail (MX) and verification (TXT) included
+# (LytronHQ/ops#125). NS is the exception: Cloudflare refuses a CNAME beside it,
+# and it means the name is delegated, which --replace-dns does not cover. At the
+# zone's own name NS is not a delegation, so the API is left to judge.
+ALL_RECORDS="$(cf_list "/zones/${ZONE_ID}/dns_records?name=$(uri "$HOSTNAME_")")"
+DELEGATED="$(jq -r '[.result[] | select(.type == "NS") | .content] | join(", ")' <<<"$ALL_RECORDS")"
+if [ -n "$DELEGATED" ] && [ "${HOSTNAME_,,}" != "${ZONE,,}" ]; then
+  die "$HOSTNAME_ is delegated with NS records ($DELEGATED), and a CNAME cannot be created beside them. Nothing was changed. Remove them yourself if the delegation is no longer used, or pick another hostname."
+fi
+RECORDS="$(jq -c '{result: [.result[] | select(.type | IN("A", "AAAA", "CNAME"))]}' <<<"$ALL_RECORDS")"
+KEPT_RECORDS="$(jq -r '[.result[] | .type | select(IN("A", "AAAA", "CNAME") | not)] | unique | join(", ")' <<<"$ALL_RECORDS")"
 mine() { # record-json -> true when it is the CNAME of THIS tunnel
   [ -n "$TUNNEL_ID" ] && jq -e --arg t "${TUNNEL_ID}.cfargotunnel.com" '.type == "CNAME" and .content == $t' >/dev/null <<<"$1"
 }
@@ -192,16 +290,17 @@ else
 fi
 
 # --- ingress ------------------------------------------------------------------------
-# The catch-all 404 is required: a configuration without one is rejected.
 log "==> ingress: $HOSTNAME_ -> $ORIGIN"
+[ -z "$OTHER_RULES" ] || log "· keeping the tunnel's other rules: $OTHER_RULES"
 cf PUT "/accounts/${ACCOUNT_ID}/cfd_tunnel/${TUNNEL_ID}/configurations" \
-  "$(jq -nc --arg h "$HOSTNAME_" --arg o "$ORIGIN" '{config: {ingress: [{hostname: $h, service: $o}, {service: "http_status:404"}]}}')" >/dev/null
+  "$(jq -c '{config: .}' <<<"$NEW_CONFIG")" >/dev/null
 
 # --- DNS ----------------------------------------------------------------------------
 # Proxied, always: an unproxied record would publish the tunnel's address and
 # skip everything Cloudflare puts in front of it, Access included.
 TARGET="${TUNNEL_ID}.cfargotunnel.com"
 BODY="$(jq -nc --arg n "$HOSTNAME_" --arg c "$TARGET" '{type: "CNAME", name: $n, content: $c, proxied: true, comment: "edge.sh tunnel"}')"
+[ -z "$KEPT_RECORDS" ] || log "· keeping the other records at $HOSTNAME_: $KEPT_RECORDS"
 OURS=""
 while read -r r; do
   [ -n "$r" ] || continue
@@ -209,8 +308,8 @@ while read -r r; do
   if jq -e --arg t "$TARGET" '.type == "CNAME" and .content == $t' >/dev/null <<<"$r"; then
     OURS="$id"
   else
-    # Only reached with --replace-dns. A CNAME cannot sit beside other records
-    # of the same name, so every one of them goes, not just the first.
+    # Only reached with --replace-dns. A CNAME cannot sit beside an A, AAAA or
+    # another CNAME of the same name, so every one goes, not just the first.
     log "==> removing $(jq -r '"\(.type) \(.content)"' <<<"$r") at $HOSTNAME_ (--replace-dns)"
     cf DELETE "/zones/${ZONE_ID}/dns_records/${id}" >/dev/null
   fi
@@ -258,7 +357,8 @@ Prints, on stdout, for each --token:
   CF_ACCESS_CLIENT_SECRET_<NAME>=…   ONLY when this run created or rotated it
 <NAME> is the token name upper-cased, anything not A-Z0-9 turned into _.
 Cloudflare returns a secret exactly once, at creation, so a re-run cannot
-reprint it: store what you see. Everything else goes to stderr.
+reprint it: store what you see, and never redirect a re-run onto the file that
+holds the secrets, which would empty it. Everything else goes to stderr.
 
 Options — every input is one; nothing is read from the environment:
   --provider <name>        who provides the gate: cloudflare (the default,
@@ -280,7 +380,12 @@ Options — every input is one; nothing is read from the environment:
 
 Tokens already in the policy but not named in this run are KEPT, as long as
 they still exist. So each consumer can manage its own token from wherever its
-secret needs to end up, and one run cannot lock another consumer out.
+secret needs to end up, and one run cannot lock another consumer out. The
+policy's other settings (require, exclude, session duration) are kept too.
+
+Refused before anything is changed, and named: another policy on the
+application, two policies with the managed name, and an include rule in the
+managed policy that is not a service token. Each is another way in.
 
 Needs curl and jq (and bash 4.4+). Runs on a workstation or in CI, not on a
 target host.
@@ -334,8 +439,19 @@ APP_NAME="${APP_NAME:-$HOSTNAME_}"
 # reused it, stored a client id with no secret, and could not authenticate —
 # while rotating it to fix one silently broke the other.
 [ "${#TOKENS[@]}" -gt 0 ] || TOKENS=("${APP_NAME}-client")
+# Compared name by name: matched against the names joined with spaces, --rotate
+# "ci backup" also rotated "ci", whose old secret stopped working at once
+# (LytronHQ/ops#125).
+is_in() { # value items…
+  local want="$1" item; shift
+  for item in "$@"; do if [ "$item" = "$want" ]; then return 0; fi; done
+  return 1
+}
+# A name given twice was minted twice on a first run.
+dup="$(printf '%s\n' "${TOKENS[@]}" | sort | uniq -d | head -1)"
+[ -z "$dup" ] || die "--token '$dup' is given more than once"
 for r in "${ROTATE[@]}"; do
-  case " ${TOKENS[*]} " in *" $r "*) ;; *) die "--rotate '$r' is not one of the --token names" ;; esac
+  is_in "$r" "${TOKENS[@]}" || die "--rotate '$r' is not one of the --token names"
 done
 
 if [ "$TOKEN_FILE" = "-" ]; then
@@ -352,15 +468,41 @@ command -v curl >/dev/null || die "missing curl"
 
 cf() {
   local method="$1" path="$2" body="${3:-}" out args=()
-  [ -z "$body" ] || args=(-H 'Content-Type: application/json' -d "$body")
+  # The body goes on stdin: a tunnel's whole configuration can be larger than
+  # one argument may be.
+  [ -z "$body" ] || args=(-H 'Content-Type: application/json' -d @-)
   # The token goes to curl through a file descriptor (-H @file), not as an
   # argument: `-H "Authorization: Bearer …"` put it in curl's argv, readable by
   # every user through ps for as long as each request ran.
   out="$(curl -sS -X "$method" "$API$path" \
-    -H @<(printf 'Authorization: Bearer %s\n' "$API_TOKEN") "${args[@]}")"
+    -H @<(printf 'Authorization: Bearer %s\n' "$API_TOKEN") "${args[@]}" <<<"$body")"
   jq -e '.success == true' >/dev/null <<<"$out" \
     || die "Cloudflare API $method $path: $(jq -c '.errors // .' <<<"$out" 2>/dev/null || echo "$out")"
   echo "$out"
+}
+
+# cf_list PATH — every page of a list, as {"result": [...]}. Only the first page
+# used to be read, so whatever was on the second did not exist: a token there
+# was minted again (LytronHQ/ops#125). Not every endpoint says how many pages
+# there are, so without a total the first page that is not full is the last.
+cf_list() {
+  local path="$1" sep='?' page=1 size=100 all='[]' out more
+  case "$path" in *\?*) sep='&' ;; esac
+  while :; do
+    out="$(cf GET "${path}${sep}page=${page}&per_page=${size}")"
+    all="$(printf '%s\n%s\n' "$all" "$out" | jq -cs '.[0] + (.[1].result // [])')"
+    more="$(jq -r --argjson page "$page" --argjson size "$size" '
+      (.result_info // {}) as $i | (.result // [] | length) as $n
+      | if $n == 0 then false
+        elif ($i.total_pages // 0) > 0 then $page < $i.total_pages
+        elif ($i.total_count // 0) > 0 then $page * ($i.per_page // $size) < $i.total_count
+        else $n >= $size end' <<<"$out")"
+    [ "$more" = true ] || break
+    page=$((page + 1))
+    # An endpoint that ignored "page" would otherwise be read for ever.
+    [ "$page" -le 1000 ] || die "Cloudflare API GET $path: more than 1000 pages"
+  done
+  jq -c '{result: .}' <<<"$all"
 }
 
 var_name() { printf '%s' "$1" | tr '[:lower:]' '[:upper:]' | tr -c 'A-Z0-9' '_'; }
@@ -390,8 +532,33 @@ on_exit() {
 }
 trap on_exit EXIT
 
+# --- what is already there, checked BEFORE anything is changed -----------------
+# These checks used to run last, or not at all: a refused run had already minted
+# tokens and rewritten the policy (LytronHQ/ops#125).
+#
+# Access ORs policies, and ORs the include rules inside one, so anything here
+# that is not a service token in THE policy is another way past the tokens.
+# Refuse rather than remove: someone put it there.
+check_policies() { # uses POLICIES
+  local others same doors
+  others="$(jq -r --arg n "$POLICY_NAME" '[.result[] | select(.name != $n) | .name] | join(", ")' <<<"$POLICIES")"
+  [ -z "$others" ] || die "extra policies on this application: ${others}. Access ORs policies, so each one is another way past the service tokens. Remove them and re-run."
+  same="$(jq -r --arg n "$POLICY_NAME" '[.result[] | select(.name == $n) | .id] | if length > 1 then join(", ") else empty end' <<<"$POLICIES")"
+  [ -z "$same" ] || die "more than one policy on this application is named '$POLICY_NAME': ${same}. Only one can be managed, and Access ORs them, so the others are another way past the service tokens. Remove all but one and re-run."
+  doors="$(jq -r '[.result[].include[]? | keys[] | select(. != "service_token")] | unique | join(", ")' <<<"$POLICIES")"
+  [ -z "$doors" ] || die "policy '$POLICY_NAME' also includes rules that are not service tokens: ${doors}. Include rules are ORed, so each one is another way past the service tokens. Remove them and re-run."
+}
+
+ALL_TOKENS="$(cf_list "/accounts/${ACCOUNT_ID}/access/service_tokens")"
+APPS="$(cf_list "/accounts/${ACCOUNT_ID}/access/apps")"
+APP_ID="$(jq -r --arg d "$HOSTNAME_" '[.result[] | select(.domain==$d) | .id][0] // empty' <<<"$APPS")"
+POLICIES='{"result":[]}'
+if [ -n "$APP_ID" ]; then
+  POLICIES="$(cf_list "/accounts/${ACCOUNT_ID}/access/apps/${APP_ID}/policies")"
+  check_policies
+fi
+
 # --- service tokens ----------------------------------------------------------
-ALL_TOKENS="$(cf GET "/accounts/${ACCOUNT_ID}/access/service_tokens")"
 
 # ensure_token NAME ROTATE -> "<token_id> <client_id> <client_secret>"; the
 # secret is empty when an existing token was reused.
@@ -420,7 +587,7 @@ ensure_token() {
 MANAGED_IDS=()
 for name in "${TOKENS[@]}"; do
   rotate=0
-  case " ${ROTATE[*]} " in *" $name "*) rotate=1 ;; esac
+  if is_in "$name" "${ROTATE[@]}"; then rotate=1; fi
   # Assigned, not `read <<<"$(…)"`: set -e ignores a failed command substitution
   # inside a here-string, so a failed mint used to carry on with an empty id.
   res="$(ensure_token "$name" "$rotate")"
@@ -435,14 +602,14 @@ for name in "${TOKENS[@]}"; do
 done
 
 # --- application --------------------------------------------------------------
-APPS="$(cf GET "/accounts/${ACCOUNT_ID}/access/apps")"
-APP_ID="$(jq -r --arg d "$HOSTNAME_" '.result[] | select(.domain==$d) | .id' <<<"$APPS" | head -1)"
 if [ -z "$APP_ID" ]; then
   log "==> creating Access application for $HOSTNAME_"
   body="$(jq -nc --arg n "$APP_NAME" --arg d "$HOSTNAME_" --arg s "$SESSION" \
     '{name:$n, domain:$d, type:"self_hosted", session_duration:$s}')"
   res="$(cf POST "/accounts/${ACCOUNT_ID}/access/apps" "$body")"
   APP_ID="$(jq -r '.result.id' <<<"$res")"
+  POLICIES="$(cf_list "/accounts/${ACCOUNT_ID}/access/apps/${APP_ID}/policies")"
+  check_policies
 else
   log "· Access application for $HOSTNAME_ exists ($APP_ID)"
 fi
@@ -450,33 +617,51 @@ fi
 # --- policy -------------------------------------------------------------------
 # decision=non_identity is what makes a service-token rule actually gate: an
 # "allow" policy would also admit browser identity flows, which is a second door.
-POLICIES="$(cf GET "/accounts/${ACCOUNT_ID}/access/apps/${APP_ID}/policies")"
-POLICY_ID="$(jq -r --arg n "$POLICY_NAME" '.result[] | select(.name==$n) | .id' <<<"$POLICIES" | head -1)"
+POLICY="$(jq -c '.result[0] // {}' <<<"$POLICIES")" # at most one, checked above
+POLICY_ID="$(jq -r '.id // empty' <<<"$POLICY")"
 # A reusable policy is listed under the application but can only be changed at
 # the account level: Cloudflare refuses the app endpoint for it with error
 # 12130 (#85). A legacy, app-scoped policy is still updated where it lives.
-POLICY_REUSABLE="$(jq -r --arg n "$POLICY_NAME" \
-  '[.result[] | select(.name==$n)][0].reusable // false' <<<"$POLICIES")"
+POLICY_REUSABLE="$(jq -r '.reusable // false' <<<"$POLICY")"
 
 # Every token in ONE policy: include entries are ORed, so this admits any of
 # them and nothing else, and revoking one leaves the rest working. The tokens
 # this run manages, plus any already in the policy that still exist — rewriting
 # the policy from this run's list alone would lock out every consumer that
 # manages its token elsewhere, silently and from somewhere unrelated.
-KEPT="$(jq -r --arg n "$POLICY_NAME" \
-  '.result[] | select(.name==$n) | .include[]? | .service_token.token_id // empty' <<<"$POLICIES")"
+#
+# `if`, not `grep … && echo`: when the last token in the policy had been deleted
+# the loop ended with grep's status, and set -e stopped the run with no message,
+# on every re-run (LytronHQ/ops#125).
+KEPT="$(jq -r '.include[]? | .service_token.token_id // empty' <<<"$POLICY")"
 EXISTING="$(jq -r '.result[].id' <<<"$ALL_TOKENS")"
-ids="$(printf '%s\n' "${MANAGED_IDS[@]}"
-       for k in $KEPT; do grep -qxF "$k" <<<"$EXISTING" && echo "$k"; done)"
-ids="$(awk 'NF && !seen[$0]++' <<<"$ids")"
+ids=("${MANAGED_IDS[@]}")
 for k in $KEPT; do
-  grep -qxF "$k" <<<"$ids" && ! printf '%s\n' "${MANAGED_IDS[@]}" | grep -qxF "$k" \
-    && log "· keeping token $k already in the policy"
+  if is_in "$k" "${ids[@]}"; then continue; fi
+  if grep -qxF "$k" <<<"$EXISTING"; then
+    log "· keeping token $k already in the policy"
+    ids+=("$k")
+  else
+    log "· dropping token $k from the policy: it no longer exists"
+  fi
 done
 
-pbody="$(jq -nc --arg n "$POLICY_NAME" --arg ids "$ids" \
-  '{name:$n, decision:"non_identity",
-    include:[$ids | split("\n")[] | select(. != "") | {service_token:{token_id:.}}]}')"
+# An update replaces the policy, so what this script does not manage is copied
+# from the one that is there. Leaving out `require` or `exclude` would weaken the
+# gate (LytronHQ/ops#125). These are the optional fields the API accepts;
+# precedence only exists on a policy that belongs to one application.
+pbody="$(jq -c --arg n "$POLICY_NAME" '
+  . as $old
+  | [("require", "exclude", "session_duration", "approval_groups", "approval_required",
+      "connection_rules", "isolation_required", "mfa_config",
+      "policy_resolution_account_id",
+      "purpose_justification_prompt", "purpose_justification_required",
+      (if $old.reusable == true then empty else "precedence" end)) as $k
+     | select($old[$k] | . != null and . != false and . != "" and . != [] and . != {})
+     | {($k): $old[$k]}]
+  | (add // {}) + {name: $n, decision: "non_identity",
+      include: [$ARGS.positional[] | {service_token: {token_id: .}}]}
+  ' --args "${ids[@]}" <<<"$POLICY")"
 if [ -z "$POLICY_ID" ]; then
   log "==> creating Service Auth policy $POLICY_NAME"
   cf POST "/accounts/${ACCOUNT_ID}/access/apps/${APP_ID}/policies" "$pbody" >/dev/null
@@ -489,11 +674,6 @@ else
     cf PUT "/accounts/${ACCOUNT_ID}/access/apps/${APP_ID}/policies/${POLICY_ID}" "$pbody" >/dev/null
   fi
 fi
-
-# Any other policy on this application is a way in that bypasses the tokens.
-# Refuse to leave one in place silently.
-OTHERS="$(jq -r --arg n "$POLICY_NAME" '[.result[] | select(.name != $n) | .name] | join(", ")' <<<"$POLICIES")"
-[ -z "$OTHERS" ] || die "extra policies on this application: ${OTHERS}. Access ORs policies, so each one is another way past the service tokens. Remove them and re-run."
 
 log "==> done."
 EMITTED=1

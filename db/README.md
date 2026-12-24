@@ -12,7 +12,7 @@ worked.
 ## Get it
 
 ```sh
-./ops-get db.sh v5.0.0
+./ops-get db.sh v6.1.1
 ```
 
 ## Use it
@@ -27,7 +27,7 @@ worked.
 
 ```
 checkpoint: asking PocketBase to fold its WAL in (__pbDBOptimize__)
-  done
+  requested: PocketBase runs it in the background and does not report the result
 vacuum: SKIPPED for PocketBase — it can only run from outside the server, which
   is what deletes a live WAL after a backup (#89).
 backup: requesting backup-20261010-220227.zip
@@ -69,7 +69,9 @@ production database down).
 
 So for PocketBase the WAL is folded in by PocketBase itself, through its own
 `__pbDBOptimize__` cron job (`POST /api/crons/__pbDBOptimize__`:
-`wal_checkpoint(TRUNCATE)` and `optimize`, on the server's own connections),
+`wal_checkpoint(TRUNCATE)` and `optimize`, on the server's own connections).
+PocketBase answers as soon as it has started the job, so `maintain` cannot tell
+when or whether it finished, and the backup may start while it is running,
 and the bounded vacuum — which only exists from outside — is skipped and said
 so. `--db` and `--container` are not needed; `--credentials-file` is.
 
@@ -110,8 +112,9 @@ Every input is a flag; `--help` lists them. Nothing is read from the environment
 | `--no-backup` | | skip the backup |
 | `--heartbeat-url-file <file>` | | a file holding the heartbeat URL. A file, not a value: anyone holding the URL can fake the ping |
 
-Exit status is `1` when the checkpoint, the vacuum, the login or the backup
-fails — and then there is no heartbeat.
+Exit status is `1` when `--db` does not exist, or the checkpoint, the vacuum,
+the login or the backup fails — and then there is no heartbeat. For PocketBase,
+"the checkpoint fails" means the request to start it.
 
 ## Tests
 

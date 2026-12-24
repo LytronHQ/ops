@@ -23,8 +23,15 @@ for t in tests/*_test.sh */tests/*_test.sh tests/*_test.ps1 */tests/*_test.ps1; 
     *.ps1)
       if [ -z "$PWSH" ]; then echo "skipped (no pwsh)"; skipped=$((skipped + 1)); continue; fi
       # -Command, not -File: some pwsh installs abort on -File without a
-      # terminal. The exit code is passed through explicitly.
-      out="$("$PWSH" -NoProfile -NonInteractive -Command "& './$t'; exit \$LASTEXITCODE" 2>&1)"; rc=$? ;;
+      # terminal. The exit code is passed through explicitly — and must exist: a
+      # suite that does not parse, or stops at an unknown command, sets none,
+      # and `exit $null` is 0, so it was counted as passed (LytronHQ/ops#127).
+      out="$("$PWSH" -NoProfile -NonInteractive -Command "
+        \$ErrorActionPreference = 'Stop'
+        \$global:LASTEXITCODE = \$null
+        try { & './$t' } catch { \$_ | Out-String; exit 1 }
+        if (\$null -eq \$LASTEXITCODE) { 'FAIL: the suite ended without an exit code'; exit 1 }
+        exit \$LASTEXITCODE" 2>&1)"; rc=$? ;;
     *)
       out="$(bash "$t" 2>&1)"; rc=$? ;;
   esac

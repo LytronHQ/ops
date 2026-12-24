@@ -14,7 +14,7 @@ no `virt-install`: it builds the domains with `virsh` directly.
 Like every module, with [`ops-get`](../README.md#ops-get):
 
 ```sh
-./ops-get vmlab.sh v5.0.0
+./ops-get vmlab.sh v6.1.1
 ```
 
 ## Use it
@@ -40,7 +40,7 @@ qcow2 overlays on one cached base image.
 | `ips` | name and address |
 | `start` | boot the VMs that are not running, in the order named |
 | `stop` | shut the running ones down gracefully, and wait until they are off |
-| `destroy` | force off, undefine, delete the disks, forget the SSH host keys. Needs `--name` or `--all` |
+| `destroy` | force off, undefine, delete the disks, forget the SSH host keys. Needs `--name` or `--all`. A VM that cannot be undefined keeps its disks, and the command fails |
 | `help` | print the options |
 
 ## Options
@@ -52,7 +52,7 @@ is created. `--flag value` and `--flag=value` both work.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--name <name>` | every vmlab VM; for `create`, the default lab | the VM to act on. Repeatable. It is called `<prefix><name>`, so vmlab never touches a VM it did not make |
+| `--name <name>` | every vmlab VM; for `create`, the default lab | the VM to act on. Repeatable. It is called `<prefix><name>`. vmlab only touches a VM whose disk is under `--dir`; a name that belongs to another VM is refused |
 | `--all` | | `destroy`: every vmlab VM |
 | `--memory <size>` | `2048` | `create`: RAM. MB, or with `mb`/`gb`: `2048`, `2gb` |
 | `--vcpu <n>` | `2` | `create`: vCPUs |
@@ -60,8 +60,8 @@ is created. `--flag value` and `--flag=value` both work.
 | `--key <path>` | first of `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa` with a `.pub` | `create`: your **private** key. Its `.pub` is authorised, so this is the key you connect with |
 | `--launchpad <id>` | none | `create`: also authorise this Launchpad id's published keys — for connecting from a machine whose key is not on this one. Repeatable. Fails if the id has no keys |
 | `--user <name>` | `dev` | `create`: login user, with passwordless sudo |
-| `--image <url>` | Ubuntu 24.04 cloud image | `create`: base image, qcow2. Downloaded once, cached in `~/.cache/vmlab`. The Debian 12 `genericcloud` image works too |
-| `--prefix <p>` | `vmlab-` | VM name prefix. Everything with it is "a vmlab VM" |
+| `--image <url>` | Ubuntu 24.04 cloud image | `create`: base image, qcow2. Downloaded once per URL, cached in `~/.cache/vmlab`; each image has its own base in `--dir`. The Debian 12 `genericcloud` image works too |
+| `--prefix <p>` | `vmlab-` | VM name prefix. With `--dir`, it decides which VMs are "a vmlab VM" |
 | `--dir <path>` | `/var/tmp/vmlab` | where disks live. Must be readable by the qemu user — **not** under a `0750` home directory. Every command needs the same value `create` had. Refused if it is a symlink, not yours, or writable by group or others |
 
 The VMs are key-only, so `create` refuses to build one nobody could log into: it
@@ -79,8 +79,8 @@ All are commented in the source where they bite:
 - the backing image must sit **beside the overlays**, not under `$HOME`. qemu
   opens it as its own uid and cannot traverse a `0750` home directory, and the
   error it gives names the overlay rather than the backing file
-- the shared base image is deleted only with the **last** VM: every disk is an
-  overlay reading from it, so deleting it with one VM breaks the rest
+- a base image is deleted only when **no** disk is left in `--dir`, whatever its
+  prefix: every disk is an overlay reading from one, so deleting it breaks the rest
 - addresses come from the VM's own interface, not from the network's leases by
   name: leases outlive their VMs, and a new lab reuses the names
 - Launchpad keys are fetched on the host and written into the seed, not

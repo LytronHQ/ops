@@ -8,6 +8,22 @@ A new decision is added here in the PR that makes it.
 
 ---
 
+### edge.sh keeps or refuses what it does not manage, and never replaces it
+
+2026-12-24 · #125
+
+Cloudflare's updates replace the whole object, and edge.sh sent only the part it
+knew. A second hostname on a tunnel took the first offline; a policy lost its
+`require` and `exclude`, which made the gate weaker; `--replace-dns` deleted a
+domain's mail records. So an update now starts from what is there: the tunnel's
+other rules and settings, and the policy's other fields, are copied into it.
+
+What cannot be merged is refused by name, before anything is changed: a tunnel
+configured by a local YAML file, a hostname with NS records, a second policy, two
+policies with the managed name, an include rule that is not a service token.
+Keeping such a rule would leave a way past the tokens; removing it would undo
+something a person set up. Neither is the script's to decide.
+
 ### Destructive and lockout-prone steps check the effect, not the path or the file
 
 2026-12-24 · #122, #123, #124
