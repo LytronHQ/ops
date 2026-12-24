@@ -177,7 +177,12 @@ if [ -n "$CONTAINER" ]; then
   [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)" = true ] || die "container '$CONTAINER' is not running"
   # sqlite3 creates a missing file, checkpoints the empty database and succeeds:
   # a typo in --db sent the heartbeat for a database nobody was maintaining (#121).
-  docker exec "$CONTAINER" test -f "$DB" || die "--db: no such file $DB in container '$CONTAINER'"
+  rc=0; docker exec "$CONTAINER" test -f "$DB" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) die "--db: no such file $DB in container '$CONTAINER'" ;;
+    *) die "could not check for $DB in container '$CONTAINER' (\`test\` there exited $rc)" ;;
+  esac
   sql() { docker exec "$CONTAINER" sqlite3 -cmd ".timeout $BUSY" "$DB" "$1"; }
 else
   command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 not found (or pass --container)"

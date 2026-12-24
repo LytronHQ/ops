@@ -153,6 +153,10 @@ grep -q "no such file" "$W/log" || fail "not said: $(cat "$W/log")"
 make_db "$W/d.db" INCREMENTAL
 run --container box --db "$W/d.db" || fail "--container on a real database: $(cat "$W/log")"
 
+printf '#!/bin/sh\n[ "$1" = inspect ] && { echo true; exit 0; }\nexit 127\n' > "$W/bin/docker"
+run --container box --db "$W/d.db" && fail "a container without test passed"
+grep -q "could not check" "$W/log" || fail "a failed check was reported as a missing file: $(cat "$W/log")"
+
 echo "== bad input =="
 bad() { local want="$1" out; shift; out="$(bash "$SCRIPT" "$@" 2>&1)" && fail "accepted: $*"; grep -q -- "$want" <<<"$out" || fail "$*: $out"; }
 bad "unknown action 'vacuum'"        vacuum --db "$W/a.db"
