@@ -19,6 +19,10 @@
 #   6. --only, --skip, formats, and bad input
 #   7. a directory swapped for a symlink after the listing does not redirect
 #      the delete out of the cleaned tree (LytronHQ/ops#103)
+#   8. rotated-logs takes only names logrotate gives, never a database's
+#      binary logs; neither a symlink on the way to a category nor a newline
+#      in a name leads a delete elsewhere; a file that would not go is named
+#      and fails the run (LytronHQ/ops#123)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -230,6 +234,55 @@ chmod +x "$S/bin/rm"
 PATH="$S/bin:$PATH" bash "$SCRIPT" cleanup --root "$SR" --only thumbnails --apply >/dev/null 2>&1 || true
 [ -e "$S/swapped" ] || fail "the swap shim never ran"
 [ -e "$S/outside/victim.conf" ] || fail "a swapped-in symlink redirected the delete out of the cleaned tree"
+
+echo "== rotated-logs: logrotate's names only, never a binary log =="
+L="$W/logs"
+for f in syslog.1 a.log.12.gz messages-20260131.gz app-20260131.log.xz Xorg.0.log.old; do mk "$L/var/log/$f" 10; done
+for f in mysql/mysql-bin.000001 mysql/mysql-bin.000002.gz mysql/binlog.000123 mysql/relay-bin.1000000 mysql/mysql-bin.index \
+         installer/initial-status.gz app/export.zst syslog; do mk "$L/var/log/$f" 10; done
+bash "$SCRIPT" cleanup --root "$L" --only rotated-logs --older-than 0 --apply >/dev/null 2>"$W/stderr" || fail "rotated-logs: $(cat "$W/stderr")"
+[ "$(cd "$L/var/log" && find . -type f | LC_ALL=C sort | tr '\n' ' ')" = "./app/export.zst ./installer/initial-status.gz ./mysql/binlog.000123 ./mysql/mysql-bin.000001 ./mysql/mysql-bin.000002.gz ./mysql/mysql-bin.index ./mysql/relay-bin.1000000 ./syslog " ] \
+  || fail "rotated-logs left the wrong files: $(cd "$L/var/log" && find . -type f | tr '\n' ' ')"
+
+echo "== a symlinked .cache or thumbnails is not followed =="
+T="$W/thumbs"
+mk "$W/elsewhere/thumbnails/victim.png" 10
+mkdir -p "$T/home/mallory" "$T/home/eve/.cache"
+ln -s "$W/elsewhere" "$T/home/mallory/.cache"
+ln -s "$W/elsewhere/thumbnails" "$T/home/eve/.cache/thumbnails"
+mk "$T/home/bob/.cache/thumbnails/normal/a.png" 10
+bash "$SCRIPT" cleanup --root "$T" --only thumbnails --apply >/dev/null 2>&1 || fail "thumbnails with a symlinked .cache failed"
+[ -e "$W/elsewhere/thumbnails/victim.png" ] || fail "deleted through a symlinked .cache"
+[ ! -e "$T/home/bob/.cache/thumbnails/normal/a.png" ] || fail "a real .cache was not cleaned"
+
+echo "== a place reached through a symlink is refused, and named =="
+K="$W/linked"; mk "$W/real-log/syslog.1" 10; mkdir -p "$K/var"; ln -s "$W/real-log" "$K/var/log"
+bash "$SCRIPT" cleanup --root "$K" --only rotated-logs --older-than 0 --apply >/dev/null 2>"$W/stderr" && fail "a symlinked var/log did not fail the run"
+[ -e "$W/real-log/syslog.1" ] || fail "deleted through a symlinked var/log"
+grep -q "rotated-logs: .*reached through a symlink" "$W/stderr" || fail "the symlinked var/log was not named: $(cat "$W/stderr")"
+
+echo "== a newline in a directory name does not make a second path =="
+# "x<newline>" holding a copy of the whole path to $W/bystander: listed one per
+# line, its second line is that path.
+N="$W/newline"; mkdir -p "$W/bystander" "$N/tmp/x"$'\n'"$W/bystander"
+mk "$N/tmp/old.bin" 10
+bash "$SCRIPT" cleanup --root "$N" --only temp --older-than 0 --apply >/dev/null 2>&1 || fail "temp with a newline in a name failed"
+[ -d "$W/bystander" ] || fail "removed a directory outside tmp"
+[ -z "$(ls -A "$N/tmp")" ] || fail "the emptied directories were left in tmp"
+
+echo "== a file that cannot be deleted is named and fails the run =="
+if [ "$(id -u)" != 0 ]; then
+  F="$W/stuck"
+  mk "$F/tmp/d/stuck-temp" 10; mk "$F/var/log/d/stuck-log.1" 10; mk "$F/var/crash/d/stuck-crash" 10
+  mk "$F/home/bob/.cache/thumbnails/d/stuck-thumb" 10
+  chmod 555 "$F/tmp/d" "$F/var/log/d" "$F/var/crash/d" "$F/home/bob/.cache/thumbnails/d"
+  for c in temp:stuck-temp rotated-logs:stuck-log.1 crash-dumps:stuck-crash thumbnails:stuck-thumb; do
+    bash "$SCRIPT" cleanup --root "$F" --only "${c%%:*}" --older-than 0 --apply >/dev/null 2>"$W/stderr" && fail "${c%%:*}: a failed delete exited 0"
+    grep -q "could not clean ${c%%:*}" "$W/stderr" || fail "${c%%:*}: not named: $(cat "$W/stderr")"
+    grep -q "${c#*:}" "$W/stderr" || fail "${c%%:*}: the file was not named: $(cat "$W/stderr")"
+  done
+  chmod 755 "$F/tmp/d" "$F/var/log/d" "$F/var/crash/d" "$F/home/bob/.cache/thumbnails/d"
+fi
 
 echo "== --only, --skip, formats, bad input =="
 [ "$(run --only temp,journal --format tsv | tail -n +2 | cut -f1 | tr '\n' ' ')" = "temp journal " ] || fail "--only"

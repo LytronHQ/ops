@@ -37,6 +37,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Harden the runner, then check it and log in again
         run: sudo env OPS_TEST_DISPOSABLE=1 bash server/tests/harden_test.sh
+      # As root, because Ubuntu lets no ordinary user make the namespace it
+      # needs: the test job reports it as skipped there.
+      - name: Harden stub hosts it could be locked out of
+        run: sudo bash server/tests/harden_stub_test.sh
 
   # The PowerShell suites on a real Windows, under both engines: Windows
   # PowerShell 5.1, the one every Windows has, and PowerShell 7. A suite exiting
