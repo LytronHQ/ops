@@ -71,7 +71,7 @@ touch "$W/compose.yml"
 
 run() { PATH="$W/bin:$PATH" bash "$SCRIPT" upgrade --compose "$W/compose.yml" --service app --version-var APPV \
           --env-file "$W/app.env" --data /data --expect data.db --snapshots "$W/snaps" \
-          --health-url "http://127.0.0.1:$PORT/health" --health-retries 2 --helper-image fake "$@" 2>"$W/stderr"; }
+          --health-url "http://127.0.0.1:$PORT/health" --health-retries 2 --helper-image fake "$@" 2>"${ERR:-$W/stderr}"; }
 data() { cat "$FAKE_DOCKER/volumes/$(cat "$FAKE_DOCKER/mount")/data.db"; }
 
 echo "== a healthy upgrade =="
@@ -181,7 +181,10 @@ echo "== inline comment, and a current version that is not one =="
 reset 1.0; printf 'APPV=1.0 # pinned\n' > "$W/app.env"
 run --to 2.0; check "inline comment: $(cat "$W/stderr")" up_on 2.0
 reset 1.0; printf 'APPV=1.0;touch %s/INJECTED;true\n' "$W" > "$W/app.env"
-run --to 2.0; rc=$?
+# No slash in the value: with one, the snapshot's file name is invalid and the
+# old script failed before it could run anything.
+printf 'APPV=1.0;touch INJECTED;true\n' > "$W/app.env"
+cd "$W"; run --to 2.0; rc=$?; cd "$OLDPWD"
 check "a shell command accepted as the current version" [ "$rc" != 0 ]
 check "the env file's value was executed" [ ! -e "$W/INJECTED" ]
 
@@ -214,6 +217,40 @@ run --to interrupted; rc=$?
 check "interrupted upgrade reported success" [ "$rc" != 0 ]
 check "not rolled back after an interrupt: $(cat "$W/stderr")" up_on 2.0
 check "data not restored after an interrupt" eval '! grep -q "migrated by interrupted" <<<"$(data)"'
+
+echo "== the terminal goes away during the health wait: still rolled back =="
+rm -rf "$W/snaps"; reset 2.0; rm -f "$W/err.fifo"; mkfifo "$W/err.fifo"
+sed '/starting app unhealthy/q' "$W/err.fifo" >/dev/null &
+reader=$!
+ERR="$W/err.fifo" run --to unhealthy
+wait "$reader"
+check "not rolled back once stderr was gone" up_on 2.0
+check "data not restored once stderr was gone" eval '! grep -q "migrated by unhealthy" <<<"$(data)"'
+
+echo "== a signal after part of the archive is written =="
+rm -rf "$W/snaps"; reset 2.0; touch "$FAKE_DOCKER/kill-mid-snapshot"
+run --to 3.0
+check "partial archive kept after a signal: $(ls "$W/snaps")" [ -z "$(ls "$W/snaps")" ]
+check "not back up" up_on 2.0
+
+echo "== env-file names that are also the script's =="
+reset 1.0; printf 'APPV=1.0\nCOMPOSE=other.yml\nkv=abc\nfixed=abc\nGROUPS=g\n' > "$W/app.env"
+run --to 2.0; check "upgrade with COMPOSE/kv/fixed lines: $(cat "$W/stderr")" up_on 2.0
+check "an env-file line changed the compose file used" eval '! grep -q "other.yml" "$FAKE_DOCKER/calls"'
+
+echo "== the snapshot is only readable inside the helper (non-root, docker group) =="
+printf '#!/bin/sh\ncase "$1" in tzf) [ -n "${IN_HELPER:-}" ] || exit 2 ;; esac\nexec %s "$@"\n' "$(command -v tar)" > "$W/bin/tar"; chmod +x "$W/bin/tar"
+rm -rf "$W/snaps"; reset 2.0
+run --to 3.0; check "refused a snapshot the host cannot read: $(cat "$W/stderr")" up_on 3.0
+rm "$W/bin/tar"
+
+echo "== a service behind a compose profile =="
+rm -rf "$W/snaps"; reset 1.0; touch "$FAKE_DOCKER/profiled"
+run --from 1.0 --to 2.0; check "a profiled service refused: $(cat "$W/stderr")" up_on 2.0
+
+echo "== a second # in a comment =="
+reset 1.0; printf 'APPV=1.0 # pinned # by me\n' > "$W/app.env"
+run --to 2.0; check "two # in the comment: $(cat "$W/stderr")" up_on 2.0
 
 [ "$FAILED" = 0 ] || exit 1
 echo "PASS"

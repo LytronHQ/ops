@@ -20,10 +20,13 @@ if [ "$1" = compose ]; then
     ps)   # like compose: only running containers unless -a
           case " $* " in *" -aq "*) [ -f "$F/version" ] && echo cid1 ;; *) [ "$(cat "$F/running" 2>/dev/null)" = 1 ] && echo cid1 ;; esac
           exit 0 ;;
-    config) echo "image: app:${APPV:-unset}"; exit 0 ;;
+    config) # like compose: a service behind a profile is left out unless named
+            [ -e "$F/profiled" ] && [ -z "${2:-}" ] && { echo "services: {}"; exit 0; }
+            echo "image: app:${APPV:-unset}"; exit 0 ;;
     stop) echo 0 > "$F/running"; exit 0 ;;
     up)
       v="${APPV:?the version variable was not passed to compose}"
+      echo "$*" >> "$F/up-args"
       [ "$v" = broken ] && { echo "build failed" >&2; exit 1; }
       [ "$v" = moves ] && echo vol2 > "$F/mount"
       echo "${LASTVAR:-unset}" > "$F/lastvar"
@@ -52,12 +55,13 @@ case "$1" in
     case "$cmd" in
       *"tar czf"*)
         [ -e "$F/kill-in-snapshot" ] && { kill -TERM "$PPID"; exit 1; }
-        sh -c "$cmd" "$@"
+        [ -e "$F/kill-mid-snapshot" ] && { out="$(sed -n 's|.*tar czf \([^ ]*\) .*|\1|p' <<<"$cmd")"; echo partial > "$out"; kill -TERM "$PPID"; exit 1; }
+        IN_HELPER=1 sh -c "$cmd" "$@"
         out="$(sed -n 's|.*tar czf \([^ ]*\) .*|\1|p' <<<"$cmd")"
         [ -e "$F/truncate-snapshot" ] && truncate -s -20 "$out"
         [ -e "$F/fail-snapshot" ] && exit 1
         exit 0 ;;
     esac
-    sh -c "$cmd" "$@" ;;
+    IN_HELPER=1 sh -c "$cmd" "$@" ;;
   *) exit 0 ;;
 esac

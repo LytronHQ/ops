@@ -87,7 +87,9 @@ HELP_END
 action_upgrade() {
 
 ts()  { date -u +%FT%TZ; }
-log() { echo "[upgrade $(ts)] $*" >&2; }
+# A log line must never stop the run: with the SSH session gone, the failed write
+# ended the rollback before it did anything. From then on, write nowhere.
+log() { echo "[upgrade $(ts)] $*" >&2 || exec 2>/dev/null; }
 die() { echo "[upgrade $(ts)] ERROR: $*" >&2; exit 1; }
 usage() { help_upgrade; }
 
@@ -163,9 +165,13 @@ command -v curl >/dev/null 2>&1 || die "curl not found"
 env_value() { # raw
   local v="${1%$'\r'}" q
   for q in '"' "'"; do
-    if [[ "$v" =~ ^$q(.*)$q([[:space:]]+#.*)?[[:space:]]*$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; return; fi
+    # The first closing quote that leaves only a comment; else a value with
+    # quotes of its own, up to the last one.
+    if [[ "$v" =~ ^$q([^$q]*)$q([[:space:]]+#.*)?[[:space:]]*$ || "$v" =~ ^${q}(.*)${q}[[:space:]]*$ ]]; then
+      printf '%s' "${BASH_REMATCH[1]}"; return
+    fi
   done
-  [[ ! "$v" =~ ^(.*[^[:space:]])?[[:space:]]+#.*$ ]] || v="${BASH_REMATCH[1]}"
+  v="${v%%[[:space:]]#*}"
   printf '%s' "${v%"${v##*[![:space:]]}"}"
 }
 read_env() { # file key — the last assignment wins
@@ -198,19 +204,22 @@ log "$SERVICE: current=$CURRENT target=$TARGET"
 # compose, with the env file's variables and the given version.
 compose() { # version args…
   local v="$1"; shift
+  # Built first, and under names of their own: the env file may well define
+  # COMPOSE, which would otherwise replace the compose file being run.
+  local _cmd=(docker compose -f "$COMPOSE" "$@") _env=() _kv
   # Exported in a subshell, not passed through `env`: env's arguments are in
-  # /proc/<pid>/cmdline for every local account (#97). Names bash will not let
-  # us set (UID in many compose env files) still go through env.
+  # /proc/<pid>/cmdline for every local account (#97). Names bash keeps for
+  # itself (UID in many compose env files) still go through env.
   (
-    fixed=()
-    for kv in "${ENVVARS[@]}" "$VVAR=$v"; do
-      case "${kv%%=*}" in
-        UID|EUID|PPID|BASHOPTS|SHELLOPTS|BASH_VERSINFO) fixed+=("$kv") ;;
-        *) export "${kv?}" ;;
+    for _kv in "${ENVVARS[@]}" "$VVAR=$v"; do
+      case "${_kv%%=*}" in
+        UID|EUID|PPID|GROUPS|SECONDS|RANDOM|SRANDOM|LINENO|FUNCNAME|DIRSTACK|HISTCMD|SHELLOPTS|BASH*|EPOCH*|_cmd|_env|_kv)
+          _env+=("$_kv") ;;
+        *) export "${_kv?}" ;;
       esac
     done
-    [ "${#fixed[@]}" = 0 ] || exec env "${fixed[@]}" docker compose -f "$COMPOSE" "$@"
-    exec docker compose -f "$COMPOSE" "$@"
+    [ "${#_env[@]}" = 0 ] || exec env "${_env[@]}" "${_cmd[@]}"
+    exec "${_cmd[@]}"
   )
 }
 up() { # version
@@ -279,8 +288,9 @@ assert_same_storage() { # context
 
 # A version variable the compose file does not use would "upgrade" nothing and
 # still report success, so prove it changes something before stopping anything.
-config_current="$(compose "$CURRENT" config)" || die "compose cannot read $COMPOSE; nothing was changed."
-config_target="$(compose "$TARGET" config)" || die "compose cannot read $COMPOSE for $TARGET; nothing was changed."
+# Naming the service also includes it when it sits behind a compose profile.
+config_current="$(compose "$CURRENT" config "$SERVICE")" || die "compose cannot read $COMPOSE; nothing was changed."
+config_target="$(compose "$TARGET" config "$SERVICE")" || die "compose cannot read $COMPOSE for $TARGET; nothing was changed."
 [ "$config_current" != "$config_target" ] ||
   die "$COMPOSE is the same for $VVAR=$CURRENT and $VVAR=$TARGET — it does not use $VVAR (see --version-var). Nothing was changed."
 
@@ -300,13 +310,14 @@ in_helper() { # mode command — run in the helper image with the data at /data 
 # dropped SSH session — puts it back: restarted while nothing has changed yet
 # ("stopped"), rolled back once the new version may have touched the data
 # ("upgrading").
-PHASE=""
+PHASE="" PARTIAL=""  # PARTIAL: a snapshot not yet verified
 on_exit() {
   local rc=$? phase="$PHASE"
   PHASE=""
   trap - EXIT
   trap '' HUP INT TERM PIPE  # the recovery itself must not be interrupted
   set +e
+  [ -z "$PARTIAL" ] || rm -f "$PARTIAL"  # it would count towards --keep
   case "$phase" in
     stopped)   restart_current ;;
     upgrading) ( set -e; rollback ) ;;
@@ -328,8 +339,8 @@ compose "$CURRENT" stop "$SERVICE" >/dev/null
 
 # --- 2. snapshot --------------------------------------------------------------------
 log "snapshotting $DATA -> $SNAP"
+PARTIAL="$SNAP"
 if ! in_helper :ro "umask 077; tar czf /backup/$(basename "$SNAP") -C /data ." >/dev/null; then
-  rm -f "$SNAP"  # a partial archive would count towards --keep
   die "the snapshot failed; nothing was upgraded."
 fi
 # Also from here: the helper image's shell or umask is not ours to rely on, and
@@ -341,20 +352,21 @@ find "$SNAP_DIR" -maxdepth 1 -type f -name "$SNAP_GLOB" -exec chmod 600 {} + \
 # and pipefail fails a perfectly good snapshot whenever the file is not last.
 SNAP_BYTES="$(stat -c %s "$SNAP" 2>/dev/null || echo 0)"
 # Listed to the end even without --expect: rollback deletes the live data
-# before unpacking this, so a truncated archive must be found now.
-if ! listing="$(tar tzf "$SNAP" 2>/dev/null)"; then
-  rm -f "$SNAP"; die "the snapshot cannot be read back; nothing was upgraded."
+# before unpacking this, so a truncated archive must be found now. In the helper:
+# the archive is root's and 0600, unreadable to a user in the docker group.
+list_snapshot() { in_helper :ro "tar tzf /backup/$(basename "$SNAP")" 2>/dev/null; }
+if ! listing="$(list_snapshot)"; then
+  die "the snapshot cannot be read back; nothing was upgraded."
 fi
 if [ -n "$EXPECT" ]; then
   if ! grep -qE "(^|/)${EXPECT//./\\.}$" <<<"$listing"; then
-    rm -f "$SNAP"
     die "the snapshot has no $EXPECT ('$VOL' looks wrong or empty); nothing was upgraded."
   fi
 fi
 if [ "$SNAP_BYTES" -lt "$MIN_BYTES" ]; then
-  rm -f "$SNAP"
   die "the snapshot is implausibly small (${SNAP_BYTES}B from '$VOL', minimum $MIN_BYTES); nothing was upgraded."
 fi
+PARTIAL=""
 log "snapshot done ($(du -h "$SNAP" | cut -f1))"
 
 if [ -n "$AFTER" ]; then
@@ -366,7 +378,7 @@ fi
 rollback() {
   log "ROLLBACK to $CURRENT: restoring the previous image and the snapshot"
   compose "$TARGET" stop "$SERVICE" >/dev/null 2>&1 || true
-  tar tzf "$SNAP" >/dev/null 2>&1 ||
+  list_snapshot >/dev/null ||
     die "RESTORE NOT STARTED: the snapshot $SNAP cannot be read. The data was not touched; $SERVICE is stopped."
   in_helper "" "find /data -mindepth 1 -delete && tar xzf /backup/$(basename "$SNAP") -C /data" >/dev/null \
     || die "RESTORE FAILED. The snapshot is $SNAP; restore it by hand before starting $SERVICE."
