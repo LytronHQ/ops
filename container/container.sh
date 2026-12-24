@@ -22,7 +22,8 @@ help_upgrade() {
 cat <<'HELP_END'
 container.sh upgrade — upgrade a containerised service to a new version, with a
 consistent snapshot of its data taken first and an automatic rollback — of
-the image AND the data — if it does not come back healthy. Run on the host.
+the image AND the data — if it does not come back healthy, or the run is
+interrupted. Run on the host.
 
 
   ./container.sh upgrade --compose /opt/app/compose.yml --service app --to 2.4.0 \
@@ -141,6 +142,8 @@ VVAR="${VVAR:-VERSION}"; MIN_BYTES="${MIN_BYTES:-1}"
 [ -n "$COMPOSE" ] || die "--compose is required"
 [ -f "$COMPOSE" ] || die "--compose: no such file $COMPOSE"
 [ -n "$SERVICE" ] || die "--service is required"
+# It names snapshot files and goes into the pruning pattern.
+[[ "$SERVICE" =~ ^[A-Za-z0-9._-]+$ ]] || die "--service '$SERVICE' is not a compose service name"
 [ -n "$TARGET" ]  || die "--to is required: the version to upgrade to"
 [ -n "$DATA" ]    || die "--data is required: the data directory inside the container"
 [ -n "$HEALTH_URL" ] || die "--health-url is required: how to tell the new version is up"
@@ -154,21 +157,40 @@ command -v docker >/dev/null 2>&1 || die "docker not found"
 command -v curl >/dev/null 2>&1 || die "curl not found"
 
 # KEY=VALUE lines, as data. The script this came from `source`d its env file,
-# which runs whatever the file contains.
-read_env() { # file key
-  sed -n "s/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$2=//p" "$1" | tail -1 | sed "s/^[\"']//; s/[\"']$//"
+# which runs whatever the file contains. Values are read as compose reads them:
+# a quoted value is what is inside the quotes, and an unquoted one ends at a
+# " #" comment ("1.0 # pinned" once became the version, and broke the upgrade).
+env_value() { # raw
+  local v="${1%$'\r'}" q
+  for q in '"' "'"; do
+    if [[ "$v" =~ ^$q(.*)$q([[:space:]]+#.*)?[[:space:]]*$ ]]; then printf '%s' "${BASH_REMATCH[1]}"; return; fi
+  done
+  [[ ! "$v" =~ ^(.*[^[:space:]])?[[:space:]]+#.*$ ]] || v="${BASH_REMATCH[1]}"
+  printf '%s' "${v%"${v##*[![:space:]]}"}"
+}
+read_env() { # file key — the last assignment wins
+  local line found=""
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?"$2"=(.*)$ ]] && found="$(env_value "${BASH_REMATCH[2]}")"
+  done < "$1"
+  printf '%s' "$found"
 }
 ENVVARS=()
 if [ -n "$ENV_FILE" ]; then
-  while IFS= read -r line; do
+  # `|| [ -n "$line" ]`: read reports failure for a last line with no newline,
+  # and that variable (a data volume, say) was silently dropped.
+  while IFS= read -r line || [ -n "$line" ]; do
     [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
-    v="${BASH_REMATCH[3]}"; v="${v#[\"\']}"; v="${v%[\"\']}"
-    ENVVARS+=("${BASH_REMATCH[2]}=$v")
+    k="${BASH_REMATCH[2]}"; v="$(env_value "${BASH_REMATCH[3]}")"
+    ENVVARS+=("$k=$v")
   done < "$ENV_FILE"
   [ -n "$CURRENT" ] || CURRENT="$(read_env "$ENV_FILE" "$VVAR")"
   [ "$APP" != pocketbase ] || CURRENT="${CURRENT#v}"
 fi
 [ -n "$CURRENT" ] || die "the current version is unknown: no $VVAR in --env-file, and no --from. It is the rollback target."
+
+# It reaches compose, a file name and a shell in the helper container.
+[[ "$CURRENT" =~ ^[A-Za-z0-9._+-]+$ ]] || die "the current version '$CURRENT' is not a version"
 
 log "$SERVICE: current=$CURRENT target=$TARGET"
 [ "$CURRENT" != "$TARGET" ] || { log "already on $TARGET — nothing to do"; exit 0; }
@@ -176,7 +198,20 @@ log "$SERVICE: current=$CURRENT target=$TARGET"
 # compose, with the env file's variables and the given version.
 compose() { # version args…
   local v="$1"; shift
-  env "${ENVVARS[@]}" "$VVAR=$v" docker compose -f "$COMPOSE" "$@"
+  # Exported in a subshell, not passed through `env`: env's arguments are in
+  # /proc/<pid>/cmdline for every local account (#97). Names bash will not let
+  # us set (UID in many compose env files) still go through env.
+  (
+    fixed=()
+    for kv in "${ENVVARS[@]}" "$VVAR=$v"; do
+      case "${kv%%=*}" in
+        UID|EUID|PPID|BASHOPTS|SHELLOPTS|BASH_VERSINFO) fixed+=("$kv") ;;
+        *) export "${kv?}" ;;
+      esac
+    done
+    [ "${#fixed[@]}" = 0 ] || exec env "${fixed[@]}" docker compose -f "$COMPOSE" "$@"
+    exec docker compose -f "$COMPOSE" "$@"
+  )
 }
 up() { # version
   if [ "$BUILD" = 1 ]; then compose "$1" up -d --build "$SERVICE"; else compose "$1" up -d "$SERVICE"; fi
@@ -217,8 +252,8 @@ wait_healthy() {
 # stopped: a named volume's name, or a bind mount's host path. Reading only the
 # name would miss a bind mount and snapshot a stale — or new and EMPTY —
 # volume, with every later step reporting success.
-mount_source() {
-  local id; id="$(compose "$CURRENT" ps -q "$SERVICE" 2>/dev/null | head -1)"
+mount_source() { # ps flags: -q for the running container, -aq to include an exited one
+  local id; id="$(compose "$CURRENT" ps "${1:--q}" "$SERVICE" 2>/dev/null | head -1)" || true
   [ -n "$id" ] || return 0
   docker inspect -f "{{ range .Mounts }}{{ if eq .Destination \"$DATA\" }}{{ if .Name }}{{ .Name }}{{ else }}{{ .Source }}{{ end }}{{ end }}{{ end }}" "$id" 2>/dev/null || true
 }
@@ -229,10 +264,25 @@ log "$DATA is backed by: $VOL"
 # variable in the compose project (a bind path, say) silently falls back to a
 # default volume, and the service starts on an EMPTY data directory that passes
 # its health check — the data intact, and invisible.
+# Returns 1 when there is no container to look at. An exited one still has its
+# mounts, so it is asked for too: a new version that crashed on start was once
+# reported as "moved storage", and left down with no rollback.
 assert_same_storage() { # context
   local now; now="$(mount_source)"
-  [ "$now" = "$VOL" ] || die "$DATA moved during $1: was '$VOL', now '$now'. $SERVICE is running on the WRONG storage — usually a variable the compose file needs is missing. The data is intact at '$VOL'; stop this container before it takes writes."
+  [ -n "$now" ] || now="$(mount_source -aq)"
+  [ -n "$now" ] || return 1
+  if [ "$now" != "$VOL" ]; then
+    PHASE=""  # the data is untouched at $VOL; restoring would write to the wrong place
+    die "$DATA moved during $1: was '$VOL', now '$now'. $SERVICE is running on the WRONG storage — usually a variable the compose file needs is missing. The data is intact at '$VOL'; stop this container before it takes writes."
+  fi
 }
+
+# A version variable the compose file does not use would "upgrade" nothing and
+# still report success, so prove it changes something before stopping anything.
+config_current="$(compose "$CURRENT" config)" || die "compose cannot read $COMPOSE; nothing was changed."
+config_target="$(compose "$TARGET" config)" || die "compose cannot read $COMPOSE for $TARGET; nothing was changed."
+[ "$config_current" != "$config_target" ] ||
+  die "$COMPOSE is the same for $VVAR=$CURRENT and $VVAR=$TARGET — it does not use $VVAR (see --version-var). Nothing was changed."
 
 # A snapshot is a full copy of the service's data. The live volume sits under
 # /var/lib/docker, out of other local users' reach; a 0755 directory with 0644
@@ -240,12 +290,30 @@ assert_same_storage() { # context
 # made 0700 and every archive of this service is kept 0600; an existing
 # directory's mode is left alone, since --snapshots may name a shared one.
 [ -d "$SNAP_DIR" ] || mkdir -p -m 0700 "$SNAP_DIR"
+d='[0-9]'
+SNAP_GLOB="$SERVICE-$d$d$d$d$d$d$d${d}T$d$d$d$d$d${d}Z-*.tar.gz"
 SNAP="$SNAP_DIR/$SERVICE-$(date -u +%Y%m%dT%H%M%SZ)-$CURRENT.tar.gz"
 in_helper() { # mode command — run in the helper image with the data at /data and snapshots at /backup
   docker run --rm -v "$VOL:/data$1" -v "$SNAP_DIR:/backup" "$HELPER" sh -c "$2"
 }
-# The script stopped the service; any way out before the upgrade starts it
-# again on the version it was on, rather than leaving it down.
+# Once the script has stopped the service, every way out — an error, a signal, a
+# dropped SSH session — puts it back: restarted while nothing has changed yet
+# ("stopped"), rolled back once the new version may have touched the data
+# ("upgrading").
+PHASE=""
+on_exit() {
+  local rc=$? phase="$PHASE"
+  PHASE=""
+  trap - EXIT
+  trap '' HUP INT TERM PIPE  # the recovery itself must not be interrupted
+  set +e
+  case "$phase" in
+    stopped)   restart_current ;;
+    upgrading) ( set -e; rollback ) ;;
+  esac
+  [ -z "$phase" ] || [ "$rc" != 0 ] || rc=1
+  exit "$rc"
+}
 restart_current() {
   log "starting $SERVICE again on $CURRENT"
   up "$CURRENT" >/dev/null 2>&1 || log "could not start $SERVICE on $CURRENT — start it by hand"
@@ -253,30 +321,38 @@ restart_current() {
 
 # --- 1. stop, for a consistent snapshot ------------------------------------------
 log "stopping $SERVICE for a consistent snapshot"
+trap on_exit EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+PHASE=stopped
 compose "$CURRENT" stop "$SERVICE" >/dev/null
 
 # --- 2. snapshot --------------------------------------------------------------------
 log "snapshotting $DATA -> $SNAP"
 if ! in_helper :ro "umask 077; tar czf /backup/$(basename "$SNAP") -C /data ." >/dev/null; then
-  restart_current; die "the snapshot failed; nothing was upgraded."
+  rm -f "$SNAP"  # a partial archive would count towards --keep
+  die "the snapshot failed; nothing was upgraded."
 fi
 # Also from here: the helper image's shell or umask is not ours to rely on, and
 # snapshots made before this change are tightened too.
-find "$SNAP_DIR" -maxdepth 1 -type f -name "$SERVICE-*.tar.gz" -exec chmod 600 {} + \
+find "$SNAP_DIR" -maxdepth 1 -type f -name "$SNAP_GLOB" -exec chmod 600 {} + \
   || log "could not make the snapshots in $SNAP_DIR private (chmod 600)"
 # tar succeeds on an empty directory, so success is not evidence. Listed into a
 # variable, not piped to grep -q: grep exits at the match, tar takes SIGPIPE,
 # and pipefail fails a perfectly good snapshot whenever the file is not last.
 SNAP_BYTES="$(stat -c %s "$SNAP" 2>/dev/null || echo 0)"
+# Listed to the end even without --expect: rollback deletes the live data
+# before unpacking this, so a truncated archive must be found now.
+if ! listing="$(tar tzf "$SNAP" 2>/dev/null)"; then
+  rm -f "$SNAP"; die "the snapshot cannot be read back; nothing was upgraded."
+fi
 if [ -n "$EXPECT" ]; then
-  listing="$(tar tzf "$SNAP" 2>/dev/null || true)"
   if ! grep -qE "(^|/)${EXPECT//./\\.}$" <<<"$listing"; then
-    rm -f "$SNAP"; restart_current
+    rm -f "$SNAP"
     die "the snapshot has no $EXPECT ('$VOL' looks wrong or empty); nothing was upgraded."
   fi
 fi
 if [ "$SNAP_BYTES" -lt "$MIN_BYTES" ]; then
-  rm -f "$SNAP"; restart_current
+  rm -f "$SNAP"
   die "the snapshot is implausibly small (${SNAP_BYTES}B from '$VOL', minimum $MIN_BYTES); nothing was upgraded."
 fi
 log "snapshot done ($(du -h "$SNAP" | cut -f1))"
@@ -290,25 +366,30 @@ fi
 rollback() {
   log "ROLLBACK to $CURRENT: restoring the previous image and the snapshot"
   compose "$TARGET" stop "$SERVICE" >/dev/null 2>&1 || true
+  tar tzf "$SNAP" >/dev/null 2>&1 ||
+    die "RESTORE NOT STARTED: the snapshot $SNAP cannot be read. The data was not touched; $SERVICE is stopped."
   in_helper "" "find /data -mindepth 1 -delete && tar xzf /backup/$(basename "$SNAP") -C /data" >/dev/null \
     || die "RESTORE FAILED. The snapshot is $SNAP; restore it by hand before starting $SERVICE."
   up "$CURRENT" >/dev/null || die "ROLLBACK could not start $CURRENT. Data restored from $SNAP."
-  assert_same_storage "the rollback"
+  assert_same_storage "the rollback" || die "ROLLBACK started $CURRENT but no container exists. Data restored from $SNAP."
   wait_healthy || die "ROLLBACK started $CURRENT but it is not healthy. Data restored from $SNAP. MANUAL INTERVENTION NEEDED."
   log "rolled back: $CURRENT is healthy"
 }
 
 # --- 3. start the new version ---------------------------------------------------------
 log "starting $SERVICE $TARGET"
+PHASE=upgrading  # from here, leaving for any reason rolls back (on_exit)
 if ! up "$TARGET" >/dev/null; then
-  log "starting $TARGET failed"; rollback; exit 1
+  log "starting $TARGET failed"; exit 1
 fi
-assert_same_storage "the upgrade to $TARGET"
+assert_same_storage "the upgrade to $TARGET" || { log "$TARGET left no container"; exit 1; }
 
 # --- 4. healthy? ---------------------------------------------------------------------
 if ! wait_healthy; then
-  log "$TARGET did not become healthy"; rollback; exit 1
+  log "$TARGET did not become healthy"; exit 1
 fi
+PHASE=""
+trap - EXIT HUP INT TERM
 log "$TARGET is healthy"
 
 # --- 5. remember the new version --------------------------------------------------------
@@ -316,13 +397,16 @@ if [ -n "$ENV_FILE" ]; then
   if grep -qE "^[[:space:]]*(export[[:space:]]+)?$VVAR=" "$ENV_FILE"; then
     sed -i -E "s|^([[:space:]]*(export[[:space:]]+)?$VVAR=).*|\1$TARGET|" "$ENV_FILE"
   else
+    # Without this, a file with no final newline gets the version glued onto
+    # its last line — onto a secret, say.
+    [ -z "$(tail -c1 "$ENV_FILE")" ] || echo >> "$ENV_FILE"
     echo "$VVAR=$TARGET" >> "$ENV_FILE"
   fi
   log "$VVAR=$TARGET written to $ENV_FILE"
 fi
 
 # --- 6. keep the last N snapshots ---------------------------------------------------------
-find "$SNAP_DIR" -maxdepth 1 -name "$SERVICE-*.tar.gz" -printf '%T@ %p\n' | sort -rn | tail -n +$((KEEP + 1)) |
+find "$SNAP_DIR" -maxdepth 1 -name "$SNAP_GLOB" -printf '%T@ %p\n' | sort -rn | tail -n +$((KEEP + 1)) |
   cut -d' ' -f2- | while IFS= read -r old; do rm -f -- "$old"; done
 log "upgraded $SERVICE: $CURRENT -> $TARGET (kept the last $KEEP snapshot(s) in $SNAP_DIR)"
 }

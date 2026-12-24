@@ -17,14 +17,21 @@ vol() { mkdir -p "$F/volumes/$1"; echo "$F/volumes/$1"; }
 if [ "$1" = compose ]; then
   shift; while [ "$1" = -f ]; do shift 2; done
   case "$1" in
-    ps)   [ "$(cat "$F/running" 2>/dev/null)" = 1 ] && echo cid1; exit 0 ;;
+    ps)   # like compose: only running containers unless -a
+          case " $* " in *" -aq "*) [ -f "$F/version" ] && echo cid1 ;; *) [ "$(cat "$F/running" 2>/dev/null)" = 1 ] && echo cid1 ;; esac
+          exit 0 ;;
+    config) echo "image: app:${APPV:-unset}"; exit 0 ;;
     stop) echo 0 > "$F/running"; exit 0 ;;
     up)
       v="${APPV:?the version variable was not passed to compose}"
       [ "$v" = broken ] && { echo "build failed" >&2; exit 1; }
       [ "$v" = moves ] && echo vol2 > "$F/mount"
+      echo "${LASTVAR:-unset}" > "$F/lastvar"
       echo "migrated by $v" >> "$(vol "$(cat "$F/mount")")/data.db"
-      echo "$v" > "$F/version"; echo 1 > "$F/running"; exit 0 ;;
+      echo "$v" > "$F/version"; echo 1 > "$F/running"
+      [ "$v" = crashes ] && echo 0 > "$F/running"   # up succeeds, then the process exits
+      [ "$v" = interrupted ] && kill -TERM "$PPID"
+      exit 0 ;;
   esac
   exit 0
 fi
@@ -41,6 +48,16 @@ case "$1" in
       case "$src" in /*) ;; *) src="$(vol "$src")" ;; esac
       cmd="${cmd//$dst/$src}"
     done
-    sh -c "$cmd" ;;
+    shift 3; set -- "$@"
+    case "$cmd" in
+      *"tar czf"*)
+        [ -e "$F/kill-in-snapshot" ] && { kill -TERM "$PPID"; exit 1; }
+        sh -c "$cmd" "$@"
+        out="$(sed -n 's|.*tar czf \([^ ]*\) .*|\1|p' <<<"$cmd")"
+        [ -e "$F/truncate-snapshot" ] && truncate -s -20 "$out"
+        [ -e "$F/fail-snapshot" ] && exit 1
+        exit 0 ;;
+    esac
+    sh -c "$cmd" "$@" ;;
   *) exit 0 ;;
 esac
