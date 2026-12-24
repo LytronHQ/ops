@@ -18,8 +18,8 @@
 # Options — every input is one; nothing else is read from the environment
 # except HOME and XDG_CACHE_HOME, which say where your keys and cache are:
 #   --name <name>      the VM to act on; repeatable. The VM is called
-#                      <prefix><name>, so vmlab never touches a VM it did not
-#                      make. Without it: create makes the default lab, and
+#                      <prefix><name>; vmlab only touches a VM whose disk is
+#                      under --dir. Without it: create makes the default lab, and
 #                      status/start/stop/ips act on every vmlab VM.
 #   --all              destroy: every vmlab VM (destroy needs --name or --all)
 #   --memory <size>    create: RAM, in MB or with mb/gb (default 2048)
@@ -98,6 +98,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$LAB" ] || die "--dir is empty"
+# Ownership is told from the disk path in the domain, so spell it one way.
+while [[ "$LAB" == *?/ ]]; do LAB="${LAB%/}"; done
 
 # The lab directory holds the image every VM boots from and is written by path.
 # The default is a fixed name in world-writable /var/tmp, so whoever creates it
@@ -117,13 +119,16 @@ lab_private() {
 
 CONN="qemu:///system"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/vmlab"
-CACHED="$CACHE/$(basename "$IMAGE")"
+# One download and one base per image URL. With a single base.img, a second
+# --image was silently ignored and the VM built on the first one.
+IMAGE_ID="$(printf '%s' "$IMAGE" | sha256sum | cut -c1-12)"
+CACHED="$CACHE/$IMAGE_ID-$(basename "$IMAGE")"
 # Disks live outside $HOME on purpose: a 0750 home directory cannot be traversed
 # by the qemu user, and the failure is an opaque permission error at domain start.
 # The BACKING file every overlay reads from has to live beside them, not in the
 # cache: qemu opens it as its own uid, and it cannot traverse a 0750 home
 # directory. The cache is the download, this is the copy qemu actually reads.
-BASE="$LAB/base.img"
+BASE="$LAB/base-$IMAGE_ID.img"
 # ssh-keygen has defaulted to ed25519 for years, so ~/.ssh/id_rsa alone missed
 # most people's key.
 if [ -z "$KEY" ]; then
@@ -179,7 +184,8 @@ create_one() { # name ram vcpu disk_gb
   local name="$PREFIX$1" ram="$2" cpu="$3" size="${4:-20}"
   local disk="$LAB/$name.qcow2" seed="$LAB/$name-seed.iso"
 
-  if v dominfo "$name" >/dev/null 2>&1; then
+  if defined "$name"; then
+    ours "$name" || die "$name exists and vmlab did not make it (no disk of its own under $LAB); use another --name or --prefix"
     log "· $name already defined"
     return 0
   fi
@@ -267,8 +273,27 @@ EOF
   log "▶ created and started $name (${ram}MB, ${cpu} vCPU, ${size}G disk)"
 }
 
-# Every VM this script made: the prefix is how it knows.
-lab_vms() { v list --all --name 2>/dev/null | grep -E "^${PREFIX}" || true; }
+defined() { v dominfo "$1" >/dev/null 2>&1; }
+
+# Did this script make it? The prefix alone does not say: `--prefix web` matched
+# a hand-made "webserver-prod", and destroy removed it. Ours boot from a disk
+# named after them in the lab directory.
+ours() { # name
+  local out line
+  out="$(v domblklist "$1" 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    case "$line" in *" $LAB/$1.qcow2"|*" $LAB/$1-seed.iso") return 0 ;; esac
+  done <<<"$out"
+  return 1
+}
+
+# Every VM this script made, in this lab directory.
+lab_vms() {
+  local n
+  for n in $(v list --all --name 2>/dev/null | grep -E "^${PREFIX}" || true); do
+    if ours "$n"; then echo "$n"; fi
+  done
+}
 
 # The VMs a command acts on: those named, or every vmlab VM.
 targets() {
@@ -289,8 +314,22 @@ ip_of() { # name
   # and a new lab reuses the old names, so looking a lease up by hostname
   # returned the PREVIOUS lab's address — and the wait below was satisfied by
   # it at once. domifaddr matches on this domain's MAC, which is new each time.
-  v -q domifaddr "$1" --source lease 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -1
+  # virsh fails on a domain that is not running; under errexit and pipefail that
+  # ended destroy of a stopped VM without a word.
+  { v -q domifaddr "$1" --source lease 2>/dev/null || true; } | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -1
 }
+
+case "$CMD" in
+  status|ips|start|stop|destroy)
+    # An unreachable libvirt lists no VMs, which destroy took for "none left"
+    # and deleted the base image.
+    v list >/dev/null 2>&1 || die "cannot reach $CONN. Are you in the libvirt group?"
+    # A name is a request to act on that VM, so say why it will not be.
+    for n in "${NAMES[@]}"; do
+      ! defined "$PREFIX$n" || ours "$PREFIX$n" ||
+        die "$PREFIX$n was not made by vmlab in $LAB (no disk of its own there); not touching it. A different --dir?"
+    done ;;
+esac
 
 case "$CMD" in
   help)
@@ -313,13 +352,16 @@ case "$CMD" in
     lab_private
     if [ ! -f "$CACHED" ]; then
       log "==> downloading $(basename "$IMAGE") (once; cached in $CACHE)"
-      curl -fL --progress-bar "$IMAGE" -o "$CACHED.part" && mv "$CACHED.part" "$CACHED"
+      curl -fL --progress-bar "$IMAGE" -o "$CACHED.part" || die "could not download $IMAGE"
+      mv "$CACHED.part" "$CACHED"
     fi
     if [ ! -f "$BASE" ]; then
       # --reflink=auto: free on a filesystem that supports it, a plain copy
       # otherwise. Either way it happens once per lab, not once per VM.
-      cp --reflink=auto "$CACHED" "$BASE"
-      chmod a+r "$BASE"
+      # Renamed into place: an interrupted copy must not be reused as the base.
+      cp --reflink=auto "$CACHED" "$BASE.part"
+      chmod a+r "$BASE.part"
+      mv "$BASE.part" "$BASE"
     fi
     for e in "${SPECS[@]}"; do
       IFS=: read -r n ram cpu size <<<"$e"
@@ -399,25 +441,33 @@ case "$CMD" in
     # Deleting is the one command that must not default to everything.
     [ "${#NAMES[@]}" -gt 0 ] || [ "$ALL" = "1" ] \
       || die "destroy needs --name <name> or --all"
+    failed=0
     for n in $(targets); do
       # The next VM reuses these addresses with new host keys, so leaving the
       # old ones behind turns the following run's first ssh into a hard failure.
       ip="$(ip_of "$n")"; [ -n "$ip" ] && ssh-keygen -R "$ip" >/dev/null 2>&1 || true
       v destroy "$n" >/dev/null 2>&1 || true
       v undefine "$n" --nvram >/dev/null 2>&1 || v undefine "$n" >/dev/null 2>&1 || true
+      # A VM with snapshots, say, refuses. Deleting its disks then would leave a
+      # defined VM with nothing to boot.
+      if defined "$n"; then
+        log "!! could not remove $n; its disks are kept (see: virsh -c $CONN undefine $n)"
+        failed=1
+        continue
+      fi
       # ${…:?}: --dir is user input now, and an empty one must stop here rather
       # than turn these into paths at the root.
       rm -f "${LAB:?}/${n:?}.qcow2" "${LAB:?}/${n:?}-seed.iso"
       log "✗ removed $n"
     done
-    # Every remaining VM's disk is an overlay reading from base.img, so it goes
-    # only with the last of them. Deleting it after removing one VM would break
-    # all the others at their next boot.
-    if [ -z "$(lab_vms)" ]; then
-      rm -f "${LAB:?}/base.img"
+    # Every remaining VM's disk is an overlay reading from a base image, so the
+    # bases go only when no overlay is left — of any --prefix, not only this one.
+    if ! compgen -G "${LAB:?}/*.qcow2" >/dev/null; then
+      rm -f "${LAB:?}"/base*.img "${LAB:?}"/base*.img.part
       rmdir "$LAB" 2>/dev/null || true
-      log "(base image kept in $CACHE so the next 'create' needs no download)"
+      log "(downloaded images kept in $CACHE so the next 'create' needs no download)"
     fi
+    [ "$failed" = 0 ] || exit 1
     ;;
   *)
     die "unknown command '$CMD'. Commands: create, destroy, start, stop, status, ips, help"
