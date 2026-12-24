@@ -14,12 +14,16 @@ A policy stored with "reusable": true behaves like Cloudflare's reusable
 policies: the application's policy list still shows it (flagged), but a PUT
 through the application endpoint is refused with error 12130 — it can only be
 updated at /accounts/{id}/access/policies/{id}.
+
+Lists are paged, see paged(). A PUT replaces a policy: a field left out of it is
+gone, as "Update" is documented to work on the full policy.
 """
 import json
 import os
 import sys
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlparse
 
 PORT = int(sys.argv[1])
 STATE = sys.argv[2]
@@ -44,13 +48,36 @@ def save(name, data):
         json.dump(data, f)
 
 
+def paged(items, query):
+    """One page of items and its result_info, the way Cloudflare pages a list.
+
+    $STATE/page_size caps per_page, so a test can put an item on page 2 without
+    creating hundreds. With $STATE/no_result_info the reply does not say how
+    many pages there are, which some endpoints really do not.
+    """
+    cap = os.path.join(STATE, "page_size")
+    size = int(query.get("per_page", ["100"])[0])
+    if os.path.exists(cap):
+        with open(cap) as f:
+            size = min(size, int(f.read()))
+    page = int(query.get("page", ["1"])[0])
+    info = {"page": page, "per_page": size, "count": len(items[(page - 1) * size:page * size]),
+            "total_count": len(items), "total_pages": -(-len(items) // size)}
+    if os.path.exists(os.path.join(STATE, "no_result_info")):
+        info = None
+    return items[(page - 1) * size:page * size], info
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send(self, result, success=True, errors=None):
+    def _send(self, result, success=True, errors=None, info=None):
         errors = errors or ([] if success else [{"code": 1000, "message": "stub: refused"}])
-        body = json.dumps({"success": success, "errors": errors, "result": result}).encode()
+        reply = {"success": success, "errors": errors, "result": result}
+        if info:
+            reply["result_info"] = info
+        body = json.dumps(reply).encode()
         self.send_response(200 if success else 400)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -76,13 +103,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._send([])
         if not self._authorised():
             return
-        if self.path.endswith("/access/service_tokens"):
-            return self._send(list(load("tokens").values()))
-        if self.path.endswith("/access/apps"):
-            return self._send(list(load("apps").values()))
-        if self.path.endswith("/policies"):
-            app = self._app_id(self.path)
-            return self._send([p for p in load("policies").values() if p["app"] == app])
+        url = urlparse(self.path)
+        items = None
+        if url.path.endswith("/access/service_tokens"):
+            items = list(load("tokens").values())
+        elif url.path.endswith("/access/apps"):
+            items = list(load("apps").values())
+        elif url.path.endswith("/policies"):
+            app = self._app_id(url.path)
+            items = [p for p in load("policies").values() if p["app"] == app]
+        if items is not None:
+            page, info = paged(items, parse_qs(url.query))
+            return self._send(page, info=info)
         return self._send([])
 
     def do_POST(self):

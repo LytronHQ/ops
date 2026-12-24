@@ -12,7 +12,7 @@ Cloudflare.
 ## Get it
 
 ```sh
-./ops-get edge.sh v5.0.0
+./ops-get edge.sh v6.1.1
 ```
 
 ```sh
@@ -38,7 +38,8 @@ Edit** (account) and **DNS Edit** (zone).
 
 ```sh
 ./edge.sh tunnel --hostname app.example.com --origin http://app:8080 \
-  --account-id <account id> --api-token-file ~/.config/cloudflare/token > tunnel.env
+  --account-id <account id> --api-token-file ~/.config/cloudflare/token \
+  > tunnel.env   # run "umask 077" first, so only you can read it
 ```
 
 ```
@@ -48,9 +49,12 @@ TUNNEL_TOKEN=eyJhIjoi…
 Only that line goes to stdout; progress goes to stderr. Then, beside the service:
 
 ```sh
-docker run -d --network <the service's network> cloudflare/cloudflared:latest \
-  tunnel --no-autoupdate run --token "$TUNNEL_TOKEN"
+docker run -d --env-file tunnel.env --network <the service's network> \
+  cloudflare/cloudflared:latest tunnel --no-autoupdate run
 ```
+
+`cloudflared` reads `TUNNEL_TOKEN` from its environment. Passed as `--token`, it
+would be on the command line, readable by every user through `ps`.
 
 The token lets anyone run a connector for this tunnel: keep it as a secret.
 
@@ -79,7 +83,7 @@ Every input is a flag; `--help` lists them. Nothing is read from the environment
 | `--api-token-file <path>` | required | a file holding the API token, or `-` for stdin. Passed to `curl` through a file descriptor, never as an argument |
 | `--zone <name>` | from the hostname | the DNS zone. Without it, the longest suffix of the hostname that is a zone the token can see — the hostname itself first, for an apex |
 | `--name <name>` | the hostname | the tunnel's name; how a re-run finds it |
-| `--replace-dns` | | replace DNS records at the hostname that are not this tunnel's |
+| `--replace-dns` | | delete the `A`, `AAAA` and `CNAME` records at the hostname that are not this tunnel's. Other types are always kept |
 | `--api-base <url>` | Cloudflare's API | the tests point it at a stub |
 
 ### What it changes
@@ -87,14 +91,22 @@ Every input is a flag; `--help` lists them. Nothing is read from the environment
 | Object | Result |
 |---|---|
 | Tunnel | created if no live tunnel has `--name`, remotely managed — the connector needs only the token. A deleted tunnel with the same name is never reused |
-| Ingress | `--hostname` → `--origin`, then the catch-all `http_status:404` the API requires |
+| Ingress | the rule for `--hostname` is added, or its service changed, before any wildcard that would catch it. The tunnel's other rules and settings are kept, and the catch-all `http_status:404` the API requires is added if there is none |
 | DNS | one **proxied** CNAME to `<tunnel>.cfargotunnel.com`. Proxied always: an unproxied record would publish the tunnel's address and skip everything in front of it, Access included |
 
 **An existing DNS record that is not this tunnel's stops the run**, before
 anything is created, and is named. The script this came from replaced it
 silently — an `A` record pointing at a real server included. `--replace-dns`
-says that is intended, and then every record at the name goes: a CNAME cannot
-share a name with other records.
+says that is intended, and then every `A`, `AAAA` and `CNAME` at the name goes:
+those are the types a CNAME conflicts with. `MX`, `TXT` and the rest are kept.
+
+**Several hostnames can share one tunnel**: run once per hostname with the same
+`--name`.
+
+Two things are refused, before anything is changed, because the script cannot
+do them safely: a tunnel configured by a local YAML file, which a configuration
+from the API would override, and a hostname below the zone's own name that has
+`NS` records, which is delegated elsewhere.
 
 ### Tests
 
@@ -102,7 +114,9 @@ share a name with other records.
 (`tests/cloudflare_tunnel_stub.py`) with `curl` behind a shim that records its
 arguments: the first run's tunnel, ingress, proxied CNAME and token-only output;
 idempotent re-runs and an updated origin; a deleted tunnel not reused; a stray
-`A`/`AAAA` refused before any change, and replaced with `--replace-dns`; zone
+`A`/`AAAA` refused before any change, and replaced with `--replace-dns` while
+`MX`, `TXT` and `CAA` stay; a second hostname, path rules, wildcards and settings
+kept in the ingress; a local, unreadable or delegated target refused; zone
 discovery including an apex; a wrong token; the token never in `curl`'s argv;
 bad input.
 
@@ -124,6 +138,8 @@ Policies Write** and **Access: Service Tokens Edit** (both account-level).
 ### Use it
 
 ```sh
+umask 077   # only you can read the file
+set -C      # ">" refuses to overwrite a file that exists
 ./edge.sh access --hostname api.example.com --account-id <account id> \
   --api-token-file ~/.config/cloudflare/token \
   --token ci --token backup > credentials.env
@@ -149,7 +165,9 @@ with those values. Progress goes to stderr, so stdout is only these lines.
 
 **Store the secrets from that first run.** Cloudflare returns a service token's
 secret once, at creation. A re-run prints the client ids but cannot print a
-secret it does not have; to get a new one, rotate the token.
+secret it does not have; to get a new one, rotate the token. So never redirect a
+re-run onto the file that holds the secrets: the shell empties it before the
+script starts. `set -C` above makes the shell refuse that.
 
 ### Options
 
@@ -175,7 +193,7 @@ environment. Unknown flags and missing values stop the run before any API call.
 |---|---|
 | Access application | created for `--hostname` if none exists, type `self_hosted` |
 | Service tokens | each `--token` created if missing, duration `forever`; rotated if also a `--rotate` |
-| Policy | one policy, `decision: non_identity`, including this run's tokens **and** any already in it that still exist |
+| Policy | one policy, `decision: non_identity`, including this run's tokens **and** any already in it that still exist. Its other settings (`require`, `exclude`, session duration…) are kept |
 
 It never deletes a token. To revoke one, delete it in Cloudflare; the next run
 drops it from the policy.
@@ -191,8 +209,10 @@ Each of these happened where this script came from.
 - **Locking out another consumer.** Tokens already in the policy are kept even
   when this run does not name them, so each consumer can manage its own token
   from wherever that secret needs to go.
-- **A second door.** Access ORs policies. If the application has any policy
-  besides this one, the run fails and names it.
+- **A second door.** Access ORs policies, and the include rules inside one. If
+  the application has any other policy, two with the managed name, or an include
+  rule that is not a service token, the run names it and stops before changing
+  anything.
 - **Two applications sharing a token.** The default token name comes from the
   application, so a second application never silently reuses the first one's
   token — whose secret it could not know.
@@ -200,7 +220,8 @@ Each of these happened where this script came from.
 ### Tests
 
 `tests/access_test.sh` runs this script against a stub of the Access API
-(`tests/cloudflare_api_stub.py`): first run, idempotent re-run, partial runs keeping
+(`tests/cloudflare_access_stub.py`): first run, idempotent re-run, partial runs keeping
 other tokens, a deleted token dropping out, scoped rotation, a run dying after a
-mint, the second-policy guard, bad input, and that the API token is read from
-the file or stdin and sent.
+mint, the other ways in refused before any change, a policy's other settings
+kept, lists longer than one page, bad input, and that the API token is read from
+the file or stdin, sent, and never in `curl`'s argv.

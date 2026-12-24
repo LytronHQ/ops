@@ -10,10 +10,16 @@
 #   2. a re-run creates nothing new; a changed origin updates the ingress
 #   3. a deleted tunnel with the same name is not reused
 #   4. a DNS record that is not this tunnel's stops the run BEFORE anything is
-#      created; --replace-dns replaces every record at the name
+#      created; --replace-dns replaces every A, AAAA and CNAME at the name
 #   5. the zone is found from the hostname, apex included
 #   6. the API token is sent, and never appears in curl's arguments
 #   7. bad input fails
+#   8. a tunnel's other hostnames, paths, settings and catch-all are kept, and
+#      the hostname's rule comes before a wildcard that would catch it
+#   9. a locally configured tunnel, one whose configuration cannot be read and a
+#      hostname with NS records are refused before anything is changed
+#  10. --replace-dns deletes only A, AAAA and CNAME, never MX, TXT or CAA, and
+#      sees records on later pages
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -88,6 +94,76 @@ j dns "assert any(x['name']=='deep.app.eu.example.org' and x['zone']=='z2' for x
 run --hostname example.com --origin http://apex:1 >/dev/null || fail "apex: $(cat "$S/stderr")"
 run --hostname app.nowhere.net --origin http://x:1 >/dev/null && fail "found a zone that does not exist"
 grep -q "no zone found for app.nowhere.net" "$S/stderr" || fail "missing zone: $(cat "$S/stderr")"
+
+echo "== a second hostname on a tunnel keeps the first =="
+seed() { # file key json
+  python3 - "$S/$1.json" "$2" "$3" <<'PY'
+import json, os, sys
+f, key, value = sys.argv[1:]
+d = json.load(open(f)) if os.path.exists(f) else {}
+d[key] = json.loads(value); json.dump(d, open(f, "w"))
+PY
+}
+run --name shared --hostname one.example.com --origin http://one:1 >/dev/null || fail "shared, first: $(cat "$S/stderr")"
+run --name shared --hostname two.example.com --origin http://two:2 >/dev/null || fail "shared, second: $(cat "$S/stderr")"
+shared="t=[x['id'] for x in json.load(open('$S/tunnels.json')).values() if x['name']=='shared'][0]"
+j configs "$shared; i=d[t]['config']['ingress']; assert i==[{'hostname':'one.example.com','service':'http://one:1'},{'hostname':'two.example.com','service':'http://two:2'},{'service':'http_status:404'}], i" \
+  || fail "the first hostname was taken offline"
+
+echo "== everything else in the configuration is kept =="
+seed tunnels tk '{"id": "tk", "name": "kept", "deleted": false, "config_src": "cloudflare"}'
+seed configs tk '{"config": {"originRequest": {"connectTimeout": 5}, "warp-routing": {"enabled": true}, "ingress": [
+  {"hostname": "K.example.com", "path": "/api", "service": "http://api:1"},
+  {"hostname": "*.example.com", "service": "http://wild:1"},
+  {"hostname": "k.example.com", "service": "http://old:1", "originRequest": {"httpHostHeader": "k"}},
+  {"service": "http_status:503"}]}}'
+run --name kept --hostname k.example.com --origin http://new:1 >/dev/null || fail "kept: $(cat "$S/stderr")"
+j configs "c=d['tk']['config']; assert c=={'originRequest':{'connectTimeout':5}, 'ingress':[
+  {'hostname':'K.example.com','path':'/api','service':'http://api:1'},
+  {'hostname':'k.example.com','service':'http://new:1','originRequest':{'httpHostHeader':'k'}},
+  {'hostname':'*.example.com','service':'http://wild:1'},
+  {'service':'http_status:503'}]}, c" || fail "the configuration was not merged as expected"
+grep -q "keeping the tunnel's other rules: K.example.com (path /api), \*.example.com" "$S/stderr" || fail "kept rules not named: $(cat "$S/stderr")"
+
+echo "== a tunnel that was created but never configured =="
+seed tunnels tn '{"id": "tn", "name": "null-config", "deleted": false}'
+seed tunnels tu '{"id": "tu", "name": "unconfigured", "deleted": false}'
+for t in tn:null-config tu:unconfigured; do
+  run --name "${t#*:}" --hostname "${t%%:*}.example.com" --origin http://n:1 >/dev/null || fail "${t#*:}: $(cat "$S/stderr")"
+  j configs "i=d['${t%%:*}']['config']['ingress']; assert len(i)==2 and i[1]=={'service':'http_status:404'}, i" || fail "${t#*:}: ingress"
+done
+
+echo "== what cannot be merged is refused before anything is changed =="
+everything() { cat "$S/tunnels.json" "$S/configs.json" "$S/dns.json"; }
+refused() { # expected flags…
+  local want="$1" before; shift; before="$(everything)"
+  run --origin http://r:1 "$@" >/dev/null && fail "accepted: $*"
+  grep -q -- "$want" "$S/stderr" || fail "$*: expected '$want', got: $(cat "$S/stderr")"
+  [ "$(everything)" = "$before" ] || fail "$*: a refused run changed something"
+}
+seed tunnels tl '{"id": "tl", "name": "local-one", "deleted": false, "config_src": "local"}'
+refused "configured by a YAML file" --name local-one --hostname l.example.com
+seed tunnels tx '{"id": "tx", "name": "unreadable", "deleted": false}'
+refused "could not read the configuration" --name unreadable --hostname x.example.com
+seed dns ns1 '{"id": "ns1", "zone": "z1", "name": "del.example.com", "type": "NS", "content": "ns1.elsewhere.net"}'
+refused "ns1.elsewhere.net" --hostname del.example.com
+refused "ns1.elsewhere.net" --hostname del.example.com --replace-dns
+
+echo "== --replace-dns keeps the records a CNAME does not conflict with =="
+seed dns m1 '{"id": "m1", "zone": "z1", "name": "mail.example.com", "type": "MX", "content": "mx.example.net"}'
+seed dns m2 '{"id": "m2", "zone": "z1", "name": "mail.example.com", "type": "TXT", "content": "v=spf1 -all"}'
+seed dns m3 '{"id": "m3", "zone": "z1", "name": "mail.example.com", "type": "CAA", "content": "0 issue x"}'
+seed dns m4 '{"id": "m4", "zone": "z1", "name": "mail.example.com", "type": "A", "content": "203.0.113.9"}'
+echo 1 > "$S/page_size"
+run --hostname mail.example.com --origin http://m:1 >/dev/null && fail "an A record on page 4 was not seen"
+grep -q "A 203.0.113.9" "$S/stderr" || fail "the A record was not named: $(cat "$S/stderr")"
+grep -q "MX\|TXT" "$S/stderr" && fail "MX and TXT do not conflict, but were named: $(cat "$S/stderr")"
+run --hostname mail.example.com --origin http://m:1 --replace-dns >/dev/null || fail "mail: $(cat "$S/stderr")"
+rm "$S/page_size"
+j dns "r=sorted(x['type'] for x in d.values() if x['name']=='mail.example.com'); assert r==['CAA','CNAME','MX','TXT'], r" \
+  || fail "--replace-dns deleted records a CNAME does not conflict with"
+seed dns o1 '{"id": "o1", "zone": "z1", "name": "txt.example.com", "type": "TXT", "content": "verify"}'
+run --hostname txt.example.com --origin http://m:1 >/dev/null || fail "a TXT record alone stopped the run: $(cat "$S/stderr")"
 
 echo "== a wrong API token is refused =="
 printf 'wrong' > "$S/wrong"

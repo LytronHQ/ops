@@ -12,12 +12,12 @@ Preparing and looking after a machine: **harden** it, **clean** it up, take
 ## Get it
 
 ```sh
-./ops-get server.sh v5.0.0
+./ops-get server.sh v6.1.1
 ./server.sh <action> --help
 ```
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\ops-get.ps1 server.ps1 v5.0.0
+powershell -ExecutionPolicy Bypass -File .\ops-get.ps1 server.ps1 v6.1.1
 .\server.ps1 <action> -Help
 ```
 
@@ -35,7 +35,7 @@ server is the one place you cannot install a runtime first.
 ### Use it
 
 ```sh
-./ops-get server.sh v5.0.0 ./server.sh
+./ops-get server.sh v6.1.1 ./server.sh
 sudo ./server.sh harden
 ```
 
