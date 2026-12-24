@@ -1,0 +1,8 @@
+# Actions are pinned to commit SHAs (#99), and a pin never moves by itself:
+# checkout sat on a deprecated runtime until CI warned about it.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
