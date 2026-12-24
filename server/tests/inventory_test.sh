@@ -19,7 +19,8 @@
 #   6. the saved list: always in full, read back, stale warning, --refresh,
 #      --no-cache, and never overwriting a file that is not an inventory
 #   7. without apt's package lists, nothing is called a hand-installed .deb
-#   8. bad input fails
+#   8. a flatpak listing that half failed is not saved as complete
+#   9. bad input fails
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -227,6 +228,20 @@ mv "$LISTS" "$W/lists.away"
 [ "$(field handmade 3)" = apt ]                        || fail "handmade called dpkg with no lists to compare against"
 grep -q "cannot be told apart" "$W/stderr"             || fail "no note about the missing lists"
 mv "$W/lists.away" "$LISTS"
+
+echo "== flatpak: one of its two listings failing is not a complete list =="
+mkdir -p "$W/fbin"
+cat > "$W/fbin/flatpak" <<'FAKE'
+#!/bin/sh
+case "$*" in
+  *--app*) echo "error: could not read the installation" >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+FAKE
+chmod +x "$W/fbin/flatpak"
+PATH="$W/fbin:$PATH" bash "$SCRIPT" inventory --cache "$W/flatpak.tsv" --pm flatpak >/dev/null 2>"$W/stderr" || true
+[ ! -e "$W/flatpak.tsv" ]                             || fail "saved a list without the applications as complete"
+grep -q flatpak "$W/stderr"                            || fail "the failed flatpak listing was not named: $(cat "$W/stderr")"
 
 echo "== bad input =="
 bad() { local want="$1" out; shift; out="$(bash "$SCRIPT" inventory "$@" 2>&1)" && fail "accepted: $*"; grep -q -- "$want" <<<"$out" || fail "$*: $out"; }

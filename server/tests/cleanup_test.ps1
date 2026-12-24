@@ -20,6 +20,11 @@
 #   6. opt-in: never run unless named; package-caches keeps the version
 #      'current' points to; recycle-bin empties a file really sent to it;
 #      components reports DISM's count with the size unknown
+#   7. a junction never leads a delete out of the cleaned folder: one planted
+#      beforehand, one swapped in between listing and deleting files, and one
+#      swapped in while empty folders are removed (LytronHQ/ops#124)
+#   8. a read-only file is still removed; a place that is itself a junction is
+#      named and fails the run
 $ErrorActionPreference = 'Stop'
 if (-not ($PSVersionTable.PSEdition -ne 'Core' -or $IsWindows)) { 'Windows only'; exit 77 }
 
@@ -29,14 +34,18 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ("cleanup-test-" + [Guid]::NewGuid(
 $sysFile = Join-Path $env:SystemRoot ("Temp\ops-cleanup-test-" + [Guid]::NewGuid().ToString('N') + '.tmp')
 $lock = $null
 
-function Fail([string] $m) { [Console]::Error.WriteLine("FAIL: $m"); exit 1 }
+# Records and goes on, so that one run shows every assertion that fails.
+$failures = 0
+function Fail([string] $m) { [Console]::Error.WriteLine("FAIL: $m"); $script:failures++ }
 function Invoke-Cleanup {
   $err = Join-Path $work 'stderr.txt'
   $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
   $out = & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script cleanup @args 2> $err
   $code = $LASTEXITCODE
   $ErrorActionPreference = $old
-  return @{ Code = $code; Out = @($out); Err = ((Get-Content -LiteralPath $err -ErrorAction SilentlyContinue) -join "`n") }
+  # 5.1 wraps a child's stderr at the console width, in the middle of a message.
+  $said = (Get-Content -LiteralPath $err -ErrorAction SilentlyContinue) -join ' ' -replace '\s+', ' '
+  return @{ Code = $code; Out = @($out); Err = $said }
 }
 function New-File([string] $path, [int] $size, [int] $daysOld) {
   New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
@@ -148,6 +157,61 @@ try {
   $r = Invoke-Cleanup -Only components
   if ($r.Out[1] -notmatch '^components\s+\?\s') { Fail "the table should show the size as ?: $($r.Out[1])" }
 
+  'a junction planted beforehand is not followed, and not removed'
+  New-File "$work\outside\victim.conf" 10 400
+  New-Item -ItemType Directory -Path "$work\outside\empty" | Out-Null
+  New-Item -ItemType Junction -Path "$temp\link" -Target "$work\outside" | Out-Null
+  New-File "$temp\readonly.tmp" 10 400; (Get-Item -LiteralPath "$temp\readonly.tmp").IsReadOnly = $true
+  $r = Invoke-Cleanup -Apply -Only temp -OlderThan 0
+  if ($r.Code -ne 0) { Fail "temp with a junction in it ($($r.Code)): $($r.Err)" }
+  if (-not (Test-Path -LiteralPath "$work\outside\victim.conf")) { Fail 'a planted junction led the delete outside TEMP' }
+  if (-not (Test-Path -LiteralPath "$work\outside\empty")) { Fail 'an empty folder outside TEMP was removed through a planted junction' }
+  if (Test-Path -LiteralPath "$temp\readonly.tmp") { Fail 'a read-only file was left' }
+  if (Test-Path -LiteralPath "$temp\link") { [IO.Directory]::Delete("$temp\link") }
+
+  # Starts a cleanup of TEMP, and once $first is gone - so after the listing -
+  # swaps TEMP\zz for a junction to $target, as a racing user would. Thousands of
+  # entries sort before zz, which leaves the time to do it.
+  function Invoke-Swap([string] $first, [string] $target) {
+    $err = Join-Path $work 'swap-stderr.txt'
+    $p = Start-Process -FilePath $engine -PassThru -NoNewWindow -RedirectStandardError $err -RedirectStandardOutput (Join-Path $work 'swap-stdout.txt') `
+      -ArgumentList "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`" cleanup -Apply -Only temp -OlderThan 0"
+    $null = $p.Handle                     # without it ExitCode stays empty on 5.1
+    while ([IO.File]::Exists($first) -or [IO.Directory]::Exists($first)) { if ($p.HasExited) { throw "cleanup ended without deleting ${first}: $(Get-Content -LiteralPath $err)" } }
+    for ($i = 0; ; $i++) {
+      try { [IO.Directory]::Move("$temp\zz", "$work\zz-moved"); break } catch { if ($i -gt 200) { throw "could not swap zz: $_" }; Start-Sleep -Milliseconds 5 }
+    }
+    New-Item -ItemType Junction -Path "$temp\zz" -Target $target | Out-Null
+    if ($p.HasExited) { throw 'cleanup ended before the swap; the test proved nothing' }
+    $p.WaitForExit()
+    return @{ Code = $p.ExitCode; Err = ((Get-Content -LiteralPath $err) -join "`n") }
+  }
+
+  'a junction swapped in after the listing does not redirect the delete of a file'
+  New-File "$temp\zz\victim.conf" 10 0
+  for ($i = 0; $i -lt 6000; $i++) { [IO.File]::WriteAllText(("$temp\a{0:d5}.tmp" -f $i), 'x') }
+  $r = Invoke-Swap "$temp\a00000.tmp" "$work\outside"
+  if (-not (Test-Path -LiteralPath "$work\outside\victim.conf")) { Fail 'a swapped-in junction redirected the delete outside TEMP' }
+  if ($r.Code -ne 1 -or $r.Err -notlike '*replaced by a link while cleaning*') { Fail "the swap was not reported ($($r.Code)): $($r.Err)" }
+  if ([IO.Directory]::Exists("$temp\zz")) { [IO.Directory]::Delete("$temp\zz") }; Remove-Item -LiteralPath "$work\zz-moved" -Recurse -Force
+
+  'nor the removal of an empty folder'
+  New-Item -ItemType Directory -Path "$temp\zz\empty" -Force | Out-Null
+  New-File "$temp\one.tmp" 10 0           # nothing to delete, nothing is cleaned
+  for ($i = 0; $i -lt 6000; $i++) { [void] [IO.Directory]::CreateDirectory(("$temp\a{0:d5}-a-longer-name" -f $i)) }
+  $r = Invoke-Swap "$temp\a00000-a-longer-name" "$work\outside"
+  if (-not (Test-Path -LiteralPath "$work\outside\empty")) { Fail 'a swapped-in junction redirected the removal of an empty folder' }
+  if ([IO.Directory]::Exists("$temp\zz")) { [IO.Directory]::Delete("$temp\zz") }; Remove-Item -LiteralPath "$work\zz-moved" -Recurse -Force
+
+  'a place that is itself a junction is named and fails the run'
+  New-File "$work\elsewhere\precious.dmp" 10 400
+  Remove-Item -LiteralPath "$la\CrashDumps" -Recurse -Force
+  New-Item -ItemType Junction -Path "$la\CrashDumps" -Target "$work\elsewhere" | Out-Null
+  $r = Invoke-Cleanup -Apply -Only crash-dumps
+  if (-not (Test-Path -LiteralPath "$work\elsewhere\precious.dmp")) { Fail 'deleted through a CrashDumps that is a junction' }
+  if ($r.Code -ne 1 -or $r.Err -notlike '*CrashDumps left alone*') { Fail "the junction was not named ($($r.Code)): $($r.Err)" }
+  [IO.Directory]::Delete("$la\CrashDumps")
+
   'bad input'
   $r = Invoke-Cleanup -Only temp crash-dumps
   if ($r.Code -eq 0) { Fail 'a stray argument was bound to some other parameter instead of failing' }
@@ -156,8 +220,7 @@ try {
   $r = Invoke-Cleanup -Format html
   if ($r.Code -eq 0 -or $r.Err -notlike "*-Format 'html'*") { Fail "-Format html: $($r.Err)" }
 
-  'PASS'
-  $passed = $true
+  if ($failures -eq 0) { 'PASS'; $passed = $true }
 }
 finally {
   if ($lock) { $lock.Close() }

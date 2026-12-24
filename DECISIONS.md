@@ -24,6 +24,34 @@ policies with the managed name, an include rule that is not a service token.
 Keeping such a rule would leave a way past the tokens; removing it would undo
 something a person set up. Neither is the script's to decide.
 
+### Destructive and lockout-prone steps check the effect, not the path or the file
+
+2026-12-24 · #122, #123, #124
+
+An audit found one mistake in three places: acting on something other than what
+had been checked. `harden` looked for a key, not for whether sshd would accept
+it, and reported steps done because their commands had run. `cleanup` listed
+paths and deleted by path, so a symlink, junction or newline in between sent the
+delete elsewhere.
+
+- `harden` asks sshd, ufw, systemd and apt for the effective state, and keeps
+  password login whenever it is unsure. Its StrictModes check is stricter than
+  Debian's sshd (which tolerates a private group), because a wrong "no" only
+  leaves passwords on. `PermitRootLogin` is tightened only from `yes`.
+- The same goes for what cannot be known from the host: which address the
+  operator comes from, or what an `AuthorizedKeysCommand` returns. A host that
+  relies on those keeps its passwords and exits 1, which is a nuisance; the
+  first version assumed the best there and still locked people out in review.
+  Key options are a list of harmless ones, so an unknown one counts as a no.
+- `PATH` loses its relative entries instead of being fixed: a fixed one would
+  hide the tools `inventory` looks for, and the tests' stubs.
+- `server.sh cleanup` starts `find` at a directory no user can replace and
+  deletes with `-execdir`. `rotated-logs` lists the names logrotate gives instead
+  of excluding known databases: the next database's names are not known.
+- `server.ps1 cleanup` deletes through a handle opened without following links,
+  using Win32 calls compiled by `Add-Type`. PowerShell has no cmdlet that can,
+  and checking the path first only narrows the race.
+
 ### A module is a subject, and what it does is an action
 
 2026-10-01 · #69, #70, #73, #74

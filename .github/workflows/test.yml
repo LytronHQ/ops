@@ -37,6 +37,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Harden the runner, then check it and log in again
         run: sudo env OPS_TEST_DISPOSABLE=1 bash server/tests/harden_test.sh
+      # As root, because Ubuntu lets no ordinary user make the namespace it
+      # needs: the test job reports it as skipped there.
+      - name: Harden stub hosts it could be locked out of
+        run: sudo bash server/tests/harden_stub_test.sh
 
   # The PowerShell suites on a real Windows, under both engines: Windows
   # PowerShell 5.1, the one every Windows has, and PowerShell 7. A suite exiting
@@ -80,6 +84,9 @@ jobs:
         run: |
           $engine = (Get-Process -Id $PID).Path
           "engine: $engine, PowerShell $($PSVersionTable.PSVersion) $($PSVersionTable.PSEdition)"
+          # GitHub sets Stop, and under it 5.1 ends the step at a suite's first
+          # line on stderr, hiding the rest of what failed.
+          $ErrorActionPreference = 'Continue'
           $failed = @()
           foreach ($t in Get-ChildItem -Recurse -Filter *_test.ps1) {
             $rel = Resolve-Path -Relative $t.FullName
