@@ -266,9 +266,11 @@ echo "== a newline in a directory name does not make a second path =="
 # line, its second line is that path.
 N="$W/newline"; mkdir -p "$W/bystander" "$N/tmp/x"$'\n'"$W/bystander"
 mk "$N/tmp/old.bin" 10
-bash "$SCRIPT" cleanup --root "$N" --only temp --older-than 0 --apply >/dev/null 2>&1 || fail "temp with a newline in a name failed"
+# A directory made while files are being deleted was not old when listed: it stays.
+mkdir -p "$W/nbin"; printf '#!/bin/sh\ncase "$*" in *./*) mkdir -p "%s" ;; esac\nexec %s "$@"\n' "$N/tmp/new" "$(command -v rm)" > "$W/nbin/rm"; chmod +x "$W/nbin/rm"
+PATH="$W/nbin:$PATH" bash "$SCRIPT" cleanup --root "$N" --only temp --older-than 0 --apply >/dev/null 2>&1 || fail "temp with a newline in a name failed"
 [ -d "$W/bystander" ] || fail "removed a directory outside tmp"
-[ -z "$(ls -A "$N/tmp")" ] || fail "the emptied directories were left in tmp"
+[ "$(ls -A "$N/tmp")" = new ] || fail "tmp should hold only the new directory: $(ls -A "$N/tmp")"
 
 echo "== a file that cannot be deleted is named and fails the run =="
 if [ "$(id -u)" != 0 ]; then

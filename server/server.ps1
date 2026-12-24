@@ -249,23 +249,216 @@ $How = @{
 }
 if ($Age -eq 0) { foreach ($k in 'temp', 'update-downloads', 'crash-dumps', 'error-reports') { $How[$k] = 'any age' } }
 
+# Listing and deleting go through this, not Get-ChildItem and Remove-Item. Those
+# work by path, and a path is resolved again on every use: in a folder others
+# can write to, C:\Windows\Temp above all, a user could swap a listed folder for
+# a junction, and an elevated delete then removed files of their choice
+# (LytronHQ/ops#124). Here nothing is walked through a reparse point, and a file
+# is opened without following one, asked where it really is, and deleted through
+# that same open handle, so there is no second lookup to redirect.
+# C# 5 only: that is what Windows PowerShell 5.1 compiles.
+if (-not ('OpsCleanup.Safe' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+namespace OpsCleanup {
+  public class Entry {
+    public string Name; public string Rel; public long Length; public DateTime LastWriteTime; public DateTime CreationTime;
+  }
+  public static class Safe {
+    const uint DELETE = 0x10000, READ_ATTRIBUTES = 0x80, WRITE_ATTRIBUTES = 0x100;
+    const uint SHARE_ALL = 7, OPEN_EXISTING = 3, BACKUP_SEMANTICS = 0x02000000, OPEN_REPARSE_POINT = 0x00200000;
+    const int NOT_FOUND = 2, PATH_NOT_FOUND = 3;
+    public const int Redirected = -1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicInfo { public long Creation, Access, Write, Change; public uint Attributes; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle h, StringBuilder path, uint size, uint flags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int kind, out BasicInfo info, uint size);
+    [DllImport("kernel32.dll", EntryPoint = "SetFileInformationByHandle", SetLastError = true)]
+    static extern bool SetBasicInfo(SafeFileHandle h, int kind, ref BasicInfo info, uint size);
+    [DllImport("kernel32.dll", EntryPoint = "SetFileInformationByHandle", SetLastError = true)]
+    static extern bool SetDisposition(SafeFileHandle h, int kind, ref byte delete, uint size);
+
+    static SafeFileHandle Open(string path, uint access, uint flags, out int error) {
+      SafeFileHandle h = CreateFileW(path, access, SHARE_ALL, IntPtr.Zero, OPEN_EXISTING, BACKUP_SEMANTICS | flags, IntPtr.Zero);
+      error = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+      return h;
+    }
+    static string FinalPath(SafeFileHandle h) {
+      StringBuilder b = new StringBuilder(32768);
+      uint n = GetFinalPathNameByHandleW(h, b, (uint) b.Capacity, 0);
+      if (n == 0 || n >= b.Capacity) throw new Win32Exception(Marshal.GetLastWin32Error());
+      return b.ToString();
+    }
+    static bool Same(string a, string b) { return string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
+    static string Join(string root, string rel) { return rel.Length == 0 ? root : root.TrimEnd('\\') + "\\" + rel; }
+    // For .NET, which on 5.1 takes no \\?\ paths.
+    static string Plain(string p) {
+      if (p.StartsWith("\\\\?\\UNC\\")) return "\\\\" + p.Substring(8);
+      return p.StartsWith("\\\\?\\") ? p.Substring(4) : p;
+    }
+
+    // The real path of rel under a trusted folder; null when it does not exist.
+    // The trusted folder may be a link (a profile moved to another drive);
+    // nothing below it may.
+    public static string Resolve(string trusted, string rel) {
+      int error; string root;
+      using (SafeFileHandle h = Open(trusted, READ_ATTRIBUTES, 0, out error)) {
+        if (error == NOT_FOUND || error == PATH_NOT_FOUND) return null;
+        if (error != 0) throw new Win32Exception(error);
+        root = FinalPath(h);
+      }
+      if (rel.Length == 0) return root;
+      string want = Join(root, rel);
+      using (SafeFileHandle h = Open(want, READ_ATTRIBUTES, OPEN_REPARSE_POINT, out error)) {
+        if (error == NOT_FOUND || error == PATH_NOT_FOUND) return null;
+        if (error != 0) throw new Win32Exception(error);
+        BasicInfo info;
+        if (!GetFileInformationByHandleEx(h, 0, out info, (uint) Marshal.SizeOf(typeof(BasicInfo)))) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (!Same(FinalPath(h), want) || (info.Attributes & (uint) FileAttributes.ReparsePoint) != 0)
+          throw new IOException("reached through a link or junction");
+      }
+      return want;
+    }
+
+    // 0 when it is gone, Redirected when the path now leads elsewhere, or the
+    // Windows error: 32 in use, 5 denied, 145 a folder that is not empty.
+    public static int Delete(string root, string rel) {
+      string path = Join(root, rel);
+      int error;
+      using (SafeFileHandle h = Open(path, DELETE | READ_ATTRIBUTES, OPEN_REPARSE_POINT, out error)) {
+        if (error == NOT_FOUND || error == PATH_NOT_FOUND) return 0;
+        if (error != 0) return error;
+        if (!Same(FinalPath(h), path)) return Redirected;
+        BasicInfo info;
+        if (GetFileInformationByHandleEx(h, 0, out info, (uint) Marshal.SizeOf(typeof(BasicInfo)))
+            && (info.Attributes & (uint) FileAttributes.ReadOnly) != 0) {
+          using (SafeFileHandle w = Open(path, WRITE_ATTRIBUTES | READ_ATTRIBUTES, OPEN_REPARSE_POINT, out error)) {
+            if (error != 0) return error;
+            if (!Same(FinalPath(w), path)) return Redirected;
+            BasicInfo set = new BasicInfo();   // a zero time means: leave it
+            set.Attributes = info.Attributes & ~(uint) FileAttributes.ReadOnly;
+            if (set.Attributes == 0) set.Attributes = (uint) FileAttributes.Normal;
+            if (!SetBasicInfo(w, 0, ref set, (uint) Marshal.SizeOf(typeof(BasicInfo)))) return Marshal.GetLastWin32Error();
+          }
+        }
+        byte yes = 1;
+        return SetDisposition(h, 4, ref yes, 1) ? 0 : Marshal.GetLastWin32Error();
+      }
+    }
+
+    // One folder's entries; a folder that cannot be read has none.
+    static void Read(string root, string rel, List<FileInfo> files, List<string> folders, List<string> links) {
+      try {
+        foreach (FileSystemInfo i in new DirectoryInfo(Plain(Join(root, rel))).EnumerateFileSystemInfos()) {
+          FileInfo f = i as FileInfo;
+          if (f != null) files.Add(f);
+          else if ((i.Attributes & FileAttributes.ReparsePoint) != 0) links.Add(Under(rel, i.Name));
+          else folders.Add(Under(rel, i.Name));
+        }
+      } catch (IOException) { } catch (UnauthorizedAccessException) { } catch (System.Security.SecurityException) { }
+    }
+    static string Under(string rel, string name) { return rel.Length == 0 ? name : rel + "\\" + name; }
+
+    public static List<Entry> Files(string root) {
+      List<Entry> found = new List<Entry>();
+      Files(root, "", found);
+      return found;
+    }
+    static void Files(string root, string rel, List<Entry> found) {
+      List<FileInfo> files = new List<FileInfo>(); List<string> folders = new List<string>(); List<string> links = new List<string>();
+      Read(root, rel, files, folders, links);
+      foreach (FileInfo f in files) {
+        try {
+          Entry e = new Entry();
+          e.Name = f.Name; e.Rel = Under(rel, f.Name); e.Length = f.Length; e.LastWriteTime = f.LastWriteTime; e.CreationTime = f.CreationTime;
+          found.Add(e);
+        } catch (IOException) { }              // gone since it was listed
+      }
+      foreach (string d in folders) Files(root, d, found);
+    }
+
+    // Folders left empty, deepest first, never root itself. Windows refuses to
+    // delete one that is not empty, so nothing is checked first.
+    // Returns how many now lead elsewhere.
+    public static int DeleteEmptyFolders(string root) { return Empty(root, ""); }
+    static int Empty(string root, string rel) {
+      int redirected = 0;
+      List<string> folders = new List<string>();
+      Read(root, rel, new List<FileInfo>(), folders, new List<string>());
+      foreach (string d in folders) {
+        redirected += Empty(root, d);
+        if (Delete(root, d) == Redirected) redirected++;
+      }
+      return redirected;
+    }
+
+    // A whole folder: links in it are removed as links. Adds each result that
+    // is not 0 to failures.
+    public static void DeleteTree(string root, string rel, List<int> failures) {
+      List<FileInfo> files = new List<FileInfo>(); List<string> folders = new List<string>(); List<string> links = new List<string>();
+      Read(root, rel, files, folders, links);
+      foreach (string d in folders) DeleteTree(root, d, failures);
+      foreach (FileInfo f in files) { int r = Delete(root, Under(rel, f.Name)); if (r != 0) failures.Add(r); }
+      foreach (string l in links) { int r = Delete(root, l); if (r != 0) failures.Add(r); }
+      int own = Delete(root, rel);
+      if (own != 0 && own != 145) failures.Add(own);
+    }
+  }
+}
+'@
+}
+
 $script:Partial = $false
-function Get-Files([string] $category) {
+$script:Refused = @{}
+# Folders taken as they are, link or not: Windows' own, and those the user's
+# settings name. A place is resolved from the closest one above it.
+$Trusted = @(@($Win, $env:TEMP, $env:LOCALAPPDATA, $env:ProgramData) + @(Get-ScoopRoots) +
+  @([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.RootDirectory.FullName }) |
+  Where-Object { $_ } | Sort-Object { $_.Length } -Descending)
+# A category's places that exist and may be cleaned, with their real path.
+function Get-ResolvedPlaces([string] $category) {
   foreach ($p in Get-Places $category) {
     if (-not $p.Path) { continue }
     if ($p.Admin -and -not $IsAdmin) { $script:Partial = $true; continue }
-    if (-not (Test-Path -LiteralPath $p.Path)) { continue }
-    if ($p.File) { $items = @(Get-Item -LiteralPath $p.Path -Force) }
-    else {
-      $filter = '*'; if ($p.Filter) { $filter = $p.Filter }
-      $items = @(Get-ChildItem -LiteralPath $p.Path -Recurse -File -Force -Filter $filter -ErrorAction SilentlyContinue)
+    foreach ($t in $Trusted) {
+      $base = $t.TrimEnd('\')
+      if ($p.Path.TrimEnd('\') -eq $base) { $rel = '' }
+      elseif ($p.Path.StartsWith("$base\", [StringComparison]::OrdinalIgnoreCase)) { $rel = $p.Path.Substring($base.Length + 1).TrimEnd('\') }
+      else { continue }
+      try { $p.Root = [OpsCleanup.Safe]::Resolve("$base\", $rel) }
+      catch { $script:Refused[$p.Path] = $_.Exception.GetBaseException().Message; $p.Root = $null }
+      if ($p.Root) { $p }
+      break
     }
+  }
+}
+function Get-Files([string] $category) {
+  foreach ($p in Get-ResolvedPlaces $category) {
+    if ($p.File) {
+      # Its folder is the root, so that it is deleted like any other file.
+      $i = Get-Item -LiteralPath $p.Path -Force
+      $items = @(New-Object OpsCleanup.Entry -Property @{ Name = $i.Name; Rel = $i.Name; Length = $i.Length; LastWriteTime = $i.LastWriteTime; CreationTime = $i.CreationTime })
+      $p.Root = $p.Root.Substring(0, $p.Root.LastIndexOf('\'))
+    }
+    else { $items = [OpsCleanup.Safe]::Files($p.Root) }
     foreach ($f in $items) {
+      if ($p.Filter -and $f.Name -notlike $p.Filter) { continue }
       if ($p.Keep -and $f.Name -eq $p.Keep) { continue }
       # Young by any measure Windows keeps reliably: written, or created (a
       # copied-in file keeps an old write time but gets a new creation time).
       if ($p.Aged -and $Age -gt 0 -and ($f.LastWriteTime -gt $Cutoff -or $f.CreationTime -gt $Cutoff)) { continue }
-      $f
+      @{ Root = $p.Root; Rel = $f.Rel; Length = $f.Length; Whole = $p.Whole }
     }
   }
 }
@@ -275,20 +468,8 @@ function Measure-Files($files) {
   return @{ Bytes = $b; Items = $n }
 }
 
-# Folders under a place that the deletion left empty, deepest first; never the
-# place itself.
-function Remove-EmptyFolders([string] $category) {
-  foreach ($p in Get-Places $category) {
-    if ($p.File -or $p.Filter -or -not $p.Path -or ($p.Admin -and -not $IsAdmin)) { continue }
-    if (-not (Test-Path -LiteralPath $p.Path)) { continue }
-    Get-ChildItem -LiteralPath $p.Path -Recurse -Directory -Force -ErrorAction SilentlyContinue |
-      Sort-Object { $_.FullName.Length } -Descending |
-      ForEach-Object { if (-not (Get-ChildItem -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue)) {
-        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } }
-  }
-}
-
-# Returns how many files were in use and left.
+# Returns how many files were in use and left. Anything that turned out to lead
+# elsewhere was left too, and goes to $script:Redirected.
 function Invoke-Clean([string] $category) {
   if ($category -eq 'delivery-optimization' -and (Get-Command Delete-DeliveryOptimizationCache -ErrorAction SilentlyContinue)) {
     # The owning tool: the service knows which cached content is still serving.
@@ -308,19 +489,22 @@ function Invoke-Clean([string] $category) {
     & scoop cache rm '*' 2>&1 | Out-Null
     & scoop cleanup '*' 2>&1 | Out-Null
   }
-  $inUse = 0
-  foreach ($p in Get-Places $category) {
-    if ($p.Whole -and (Test-Path -LiteralPath $p.Path)) {
-      try { Remove-Item -LiteralPath $p.Path -Recurse -Force -ErrorAction Stop } catch { $inUse++ }
+  $results = New-Object System.Collections.Generic.List[int]
+  foreach ($p in @(Get-ResolvedPlaces $category)) {
+    if ($p.Whole) {
+      # From the folder above, so that the version folder itself goes too.
+      $cut = $p.Root.LastIndexOf('\')
+      [OpsCleanup.Safe]::DeleteTree($p.Root.Substring(0, $cut), $p.Root.Substring($cut + 1), $results)
     }
   }
   foreach ($f in @(Get-Files $category)) {
-    try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop }
-    catch [System.IO.IOException] { $inUse++ }
-    catch [System.UnauthorizedAccessException] { $inUse++ }
+    if (-not $f.Whole) { $results.Add([OpsCleanup.Safe]::Delete($f.Root, $f.Rel)) }
   }
-  Remove-EmptyFolders $category
-  return $inUse
+  foreach ($p in @(Get-ResolvedPlaces $category)) {
+    if (-not ($p.File -or $p.Filter -or $p.Whole)) { $script:Redirected += [OpsCleanup.Safe]::DeleteEmptyFolders($p.Root) }
+  }
+  $script:Redirected += @($results | Where-Object { $_ -eq [OpsCleanup.Safe]::Redirected }).Count
+  return @($results | Where-Object { $_ -gt 0 }).Count
 }
 
 # The component store as DISM reports it: actual size and reclaimable package
@@ -348,6 +532,7 @@ foreach ($c in $All + $OptIn) {
   if ($Only.Count -gt 0) { if ($Only -notcontains $c) { continue } }
   elseif ($OptIn -contains $c -and $Include -notcontains $c) { continue }
   if ($Skip -contains $c) { continue }
+  $script:Refused = @{}; $script:Redirected = 0
   try {
     if ($c -eq 'components') {
       if (-not $IsAdmin) { $script:Partial = $true; continue }
@@ -370,6 +555,11 @@ foreach ($c in $All + $OptIn) {
       if ($inUse -gt 0) { $note = "; $inUse in use, left" }
     }
     $results.Add([pscustomobject] @{ Category = $c; Bytes = $bytes; Items = $before.Items; How = $How[$c] + $note })
+    foreach ($path in $script:Refused.Keys) { Write-Note "${c}: $path left alone: $($script:Refused[$path])" }
+    if ($script:Redirected -gt 0) {
+      Write-Note "${c}: $($script:Redirected) left: a folder on the way was replaced by a link while cleaning"
+    }
+    if ($script:Refused.Count -gt 0 -or $script:Redirected -gt 0) { $failed += $c }
   } catch {
     Write-Note "could not $(if ($Apply) { 'clean' } else { 'size' }) ${c}: $($_.Exception.Message)"
     $failed += $c

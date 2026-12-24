@@ -57,9 +57,9 @@ flags and bad values stop the run before anything changes. `--flag value` and
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--allow <source>:<port>[/proto]` | none | keep a port open to a source. Repeatable, or comma separated: `--allow 10.0.0.0/16:5432,192.168.1.0/24:8090/udp` is two rules. Protocol is `tcp` or `udp`, default `tcp`. An IPv6 source works: `2001:db8::/32:5432`. Anything not listed, other than SSH, is denied. Every rule is checked before anything changes, and one bad rule stops the run |
+| `--allow <source>:<port>[/proto]` | none | keep a port open to a source. Repeatable, or comma separated: `--allow 10.0.0.0/16:5432,192.168.1.0/24:8090/udp` is two rules. Protocol is `tcp` or `udp`, default `tcp`. An IPv6 source works: `2001:db8::/32:5432`. Every rule is checked before anything changes, and one bad rule stops the run; so does using it with `--skip firewall`, which would ignore it. What stays open besides these: [below](#what-the-firewall-does-not-close) |
 | `--skip <step>` | none | a step to leave alone: `firewall`, `updates`, `fail2ban` or `ssh`. Repeatable, or comma separated. Use it when one of them is managed elsewhere |
-| `--login-user <user>` | whoever ran sudo, else root | the user whose authorised key must exist before password SSH is turned off. Set it when you log in as a different user from the one running the script |
+| `--login-user <user>` | whoever ran sudo, else root | the user whose key login must work before password SSH is turned off. Set it when you log in as a different user from the one running the script |
 | `--ssh-tag <name>` | `hardening` | names the files it writes: `/etc/ssh/sshd_config.d/10-<name>.conf` and `/etc/fail2ban/jail.d/<name>.local`. Change it if something else on the host already uses that name |
 | `-h`, `--help` | | print the options |
 
@@ -80,10 +80,19 @@ hardened one.
 
 | Step | Result |
 |---|---|
-| firewall | `ufw` enabled, default deny inbound, allow outbound, the port(s) sshd listens on allowed, plus anything in `--allow` |
-| updates | `unattended-upgrades` enabled with a daily package-list refresh |
+| firewall | `ufw` enabled, default deny inbound, allow outbound, the port(s) sshd listens on allowed, plus anything in `--allow`. Read back afterwards: not active is a failure |
+| updates | `unattended-upgrades` enabled with a daily package-list refresh. `apt-daily.timer` and `apt-daily-upgrade.timer`, which start it, and the `APT::Periodic` settings in effect are checked |
 | fail2ban | installed and enabled; its `sshd` jail reads journald and bans the same port(s) the firewall allows SSH on, via `/etc/fail2ban/jail.d/<name>.local`. The stock jail reads `/var/log/auth.log`, which Debian 12 does not have, and bans port 22 whatever sshd uses |
-| ssh | a drop-in disabling password and keyboard-interactive auth, and root password login |
+| ssh | a drop-in disabling password and keyboard-interactive auth, and root password login. `PermitRootLogin` is written only when it was `yes`, so a stricter `no` stays |
+
+### What the firewall does not close
+
+- **Rules ufw already had.** They stay: this adds rules, it does not reset ufw.
+  The summary at the end lists every rule in force; remove one with
+  `ufw delete`.
+- **Ports Docker publishes.** Docker writes its own iptables rules, which come
+  before ufw's, so `-p 5432:5432` is reachable from anywhere whatever ufw says.
+  Publish on an address instead: `-p 127.0.0.1:5432:5432`.
 
 ### It will not lock you out
 
@@ -91,20 +100,34 @@ The part worth reading even if you use nothing else here. Each of these was a
 real lockout, found by running the script on a VM rather than by reading it.
 
 - **SSH on another port.** The firewall allows the port sshd actually listens
-  on — from its config and from `ssh.socket` — not "port 22".
+  on — from its config, `ListenAddress host:port` included, and from
+  `ssh.socket` — not "port 22".
 - **No key yet.** It disables **password** SSH only, and only when the user
   logging in (`--login-user`, default whoever ran sudo) has an authorised key. A server handed over
   as root + password keeps its password login, and the run exits `1` saying why.
+- **A key sshd would not accept.** The same happens when `PubkeyAuthentication`
+  is off, `AuthenticationMethods` wants more than a key, or the key file or a
+  directory above it, up to the home, is writable by others or owned by someone
+  else — sshd's `StrictModes` ignores the key then, without telling you.
 - **Something else re-enabling passwords.** sshd keeps the first value it reads,
   so a drop-in that sorts earlier silently wins. After reloading, it asks sshd
   for the effective setting, and if passwords are still on it names the file
-  responsible and exits `1`.
+  responsible and exits `1`. A `Match` block can turn them on for some users or
+  addresses only; those are looked for in the config and everything it includes,
+  named by file and line, and exit `1` too. So does an sshd that did not reload.
 - **A broken config.** The change is a drop-in validated with `sshd -t` and
-  **removed again if that fails**. The service is *reloaded*, not restarted, so
+  **undone if that fails** — the drop-in of an earlier run is put back. The service is *reloaded*, not restarted, so
   the session you are running it from is never dropped.
 
 Hardening scripts that lock you out of the machine you are hardening are a
 genre. This one tries not to join it.
+
+### Tests
+
+`tests/harden_test.sh` runs it for real on CI's disposable runner and logs in
+again afterwards. `tests/harden_stub_test.sh` covers the hosts CI does not have
+— each lockout above — with the real `sshd` reading a private `/etc/ssh` in its
+own mount namespace, and stubs for `ufw`, `systemctl` and `apt-get`.
 
 ## cleanup
 
@@ -147,9 +170,9 @@ so the number is what actually went, not what was hoped for.
 | `package-cache` | downloaded packages | `apt-get clean`, `dnf clean packages`, `pacman -Sc` — pacman keeps the versions installed |
 | `temp` | files in `/tmp` and `/var/tmp` untouched for 7 days — by modification, access *and* change time, as `systemd-tmpfiles` judges — and directories that become empty | deleted; never inside `systemd-private-*`, `snap-private-tmp` or the X11 socket directories |
 | `journal` | the systemd journal beyond `--journal-max` | `journalctl --vacuum-size`. Only archived journal files can go, so that is all it ever claims |
-| `rotated-logs` | `.gz`, `.xz`, `.bz2`, `.zst`, `.old` and numbered logs in `/var/log` older than 30 days | deleted; never the current log, never the journal |
+| `rotated-logs` | logs in `/var/log` as logrotate names them — `x.1`, `x.2.gz`, `x-20260131.gz`, `x.old` — older than 30 days | deleted; never the current log, the journal, or other numbered files such as MySQL's binary logs (`mysql-bin.000001`) |
 | `crash-dumps` | `/var/crash` and systemd coredumps older than 7 days | deleted |
-| `thumbnails` | each user's `~/.cache/thumbnails` | deleted; regenerated when needed |
+| `thumbnails` | each user's `~/.cache/thumbnails` | deleted; regenerated when needed. A `.cache` or `thumbnails` that is a symlink is left alone |
 
 **Never touched:** documents, downloads, the trash, other caches — anything a
 user made.
@@ -194,6 +217,11 @@ powershell -ExecutionPolicy Bypass -File .\\server.ps1 cleanup -Apply      # cle
 | `thumbnails` | Explorer's `thumbcache_*.db` | deleted; rebuilt on demand |
 
 - A file in use is left, and the report says how many — not a failure.
+- **Junctions are never followed.** Folders like `C:\Windows\Temp` are writable
+  by every user, so each file is opened without following links, checked to be
+  where it was listed, and deleted through that open handle. A folder swapped
+  for a junction meanwhile is left, named, and exits `1`; so is a category
+  folder that is itself a junction.
 - **Without administrator rights** your own files are sized and cleaned and the
   system's are left alone, which it says. Cleaning your own files needs no
   elevation.
@@ -228,8 +256,10 @@ except `HOME`, for whose thumbnails when not root.
 Without root it still reports, with a note that some files cannot be read and
 sizes may be incomplete.
 
-Exit status is `1` when a category could not be sized or cleaned; it is named,
-and the others still run.
+Exit status is `1` when a category could not be sized or cleaned — a file that
+could not be deleted counts, and is named — and the others still run. Under
+`--root`, a category reached through a symlink, which may lead out of it, is
+left alone and counts as well.
 
 ### Tests
 
@@ -247,7 +277,8 @@ amount reported, user files and protected directories surviving, the default
 ages keeping fresh files, pacman's rule of keeping installed versions, a
 failing tool failing the run, and bad input. A fake `docker` on `PATH` records
 every call: the only changes it may be asked for are `image prune --force` and
-`builder prune --force`.
+`builder prune --force`. Binary logs, symlinked caches, a newline in a directory
+name and undeletable files each have a case of their own.
 
 ## inventory
 

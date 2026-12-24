@@ -38,7 +38,9 @@ Options — every input is one; nothing else is read from the environment
 except who ran sudo:
   --allow <source>:<port>[/tcp|udp]
                     keep this port open to this source. Repeatable, or
-                    comma separated. Everything else inbound is denied.
+                    comma separated. Inbound is denied by default; a rule ufw
+                    already had stays, and ports Docker publishes bypass ufw.
+                    An error together with --skip firewall.
   --skip <step>     leave a step alone: firewall, updates, fail2ban or ssh.
                     Repeatable, or comma separated.
   --login-user <u>  whose key must exist before password SSH is turned off
@@ -58,9 +60,12 @@ LOCKOUT SAFETY, which is the part worth copying. Every way this script used to
 be able to cut off the person running it was found by running it, not by
 reading it, and each now has a check:
   * the firewall allows the port sshd ACTUALLY listens on, not "port 22"
-  * password SSH is only disabled when the person running this has a key
-  * the sshd drop-in is validated with `sshd -t` and removed if that fails,
-    and the service is RELOADED, not restarted, so this session survives
+  * password SSH is only disabled when the person running this has a key that
+    sshd will accept: key login on, enough by itself, and the key's file and
+    directories not writable by anyone else (StrictModes)
+  * the sshd drop-in is validated with `sshd -t` and, if that fails, the one
+    that was there before is put back; the service is RELOADED, not restarted,
+    so this session survives
 It exits non-zero whenever it declined or failed to do something, so a
 provisioning run cannot mistake a half-hardened host for a hardened one.
 HELP_END
@@ -102,6 +107,11 @@ done
 [ "$(id -u)" = "0" ] || die "must run as root"
 
 skipped() { case " ${skip[*]} " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+# Two flags that contradict each other: dropping the rule without a word left a
+# service unreachable, or thought to be restricted when it was not.
+if skipped firewall && [ "${#allow_args[@]}" -gt 0 ]; then
+  die "--allow is a firewall rule, and --skip firewall leaves the firewall alone. Drop one of them. Nothing was changed."
+fi
 
 # --- platform ----------------------------------------------------------------
 # Only what differs between distributions sits behind $family: how packages are
@@ -182,37 +192,130 @@ operator="${login_user:-${SUDO_USER:-$(id -un)}}"
 getent passwd "$operator" >/dev/null || die "--login-user: no such user '$operator'"
 sshd_as() { sshd -T -C "user=$operator,host=localhost,addr=127.0.0.1" 2>/dev/null; }
 
-has_authorized_key() {
-  local home files f
-  home="$(getent passwd "$operator" | cut -d: -f6)"
+# Whether a password gets anyone in, in the global settings or the operator's.
+# keyboard-interactive counts: through PAM it asks for the same password.
+password_login() {
+  local eff
+  eff="$({ sshd -T; sshd_as; } 2>/dev/null | awk '$1 == "passwordauthentication" || $1 == "kbdinteractiveauthentication" {print $2}' | sort -u || true)"
+  [ "$eff" != no ]
+}
+# One setting as sshd will apply it: to every login, or to the operator's.
+sshd_global() { sshd -T 2>/dev/null | awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print }'; }
+sshd_operator() { sshd_as | awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print }'; }
+
+# sshd's StrictModes: it ignores a key when the file, or a directory from there
+# up to the home, belongs to someone else or is writable by group or others.
+# Prints the first thing wrong. Debian's sshd tolerates a group with no other
+# member; this does not, because a wrong "no" here only keeps passwords on.
+strictmodes_problem() { # file home uid
+  local p home owner mode st
+  p="$(realpath -e -- "$1")" || { echo "$1 cannot be resolved"; return 0; }
+  home="$(realpath -e -- "$2" || true)"
+  while :; do
+    st="$(stat -c '%u %a' -- "$p")" || { echo "$p cannot be read"; return 0; }
+    read -r owner mode <<<"$st"
+    if [ "$owner" != 0 ] && [ "$owner" != "$3" ]; then echo "$p belongs to another user"; return 0; fi
+    if [ $((8#$mode & 8#22)) -ne 0 ]; then echo "$p is writable by group or others (chmod go-w '$p')"; return 0; fi
+    if [ "$p" = "$home" ] || [ "$p" = / ]; then return 0; fi
+    p="$(dirname -- "$p")"
+  done
+}
+
+# Whether the operator can log in with a key once passwords are off. Having one
+# in the file is not enough: sshd must accept keys at all, accept a key alone,
+# and not refuse the file. Says why not in $why.
+why=""
+key_login_works() {
+  local entry home uid files f m alone=0 bad
+  if [ "$(sshd_operator pubkeyauthentication)" != yes ]; then
+    why="sshd does not accept keys for '$operator' (PubkeyAuthentication is not yes), so the next login would be refused. Turn it on and run this again."
+    return 1
+  fi
+  # AuthenticationMethods: alternatives by spaces, all of one alternative needed.
+  # "publickey,keyboard-interactive" is key + one-time code, and turning off
+  # keyboard-interactive would end every login.
+  files="$(sshd_operator authenticationmethods)"
+  for m in ${files:-any}; do case "$m" in any|publickey|publickey,publickey) alone=1 ;; esac; done
+  if [ "$alone" = 0 ]; then
+    why="AuthenticationMethods ($files) wants more than a key from '$operator', so the next login would be refused."
+    return 1
+  fi
+  entry="$(getent passwd "$operator")"
+  home="$(cut -d: -f6 <<<"$entry")"; uid="$(cut -d: -f3 <<<"$entry")"
+  why="'$operator' has no authorised SSH key, so the next login would be refused. Add one (ssh-copy-id) and run this again, or pass --login-user <user> if you log in as a different user who has one."
   [ -n "$home" ] || return 1
   # Keys supplied by a command (LDAP, a CA lookup) cannot be checked from here;
   # whoever configured that already made sure logins work without passwords.
-  sshd_as | awk '$1 == "authorizedkeyscommand" && $2 != "none" {found=1} END {exit !found}' && return 0
+  f="$(sshd_operator authorizedkeyscommand)"
+  if [ -n "$f" ] && [ "$f" != none ]; then return 0; fi
   # Ask sshd where it looks rather than assuming ~/.ssh/authorized_keys.
-  files="$(sshd_as | awk '$1 == "authorizedkeysfile" {$1 = ""; print}')"
+  files="$(sshd_operator authorizedkeysfile)"
   for f in ${files:-.ssh/authorized_keys}; do
     f="${f//%h/$home}"; f="${f//%u/$operator}"; f="${f//%%/%}"
     case "$f" in /*) ;; *) f="$home/$f" ;; esac
-    grep -qE '^[^#]*(ssh-|ecdsa-|sk-)' "$f" 2>/dev/null && return 0
+    grep -qE '^[^#]*(ssh-|ecdsa-|sk-)' "$f" 2>/dev/null || continue
+    [ "$(sshd_operator strictmodes)" != no ] || return 0
+    bad="$(strictmodes_problem "$f" "$home" "$uid")"
+    [ -n "$bad" ] || return 0
+    why="sshd will ignore the key of '$operator': $bad. Fix that and run this again."
   done
   return 1
 }
 
+# "file:line" of each Match block line that turns password login on, following
+# Include as sshd does. `sshd -T` answers for one user from one address, so a
+# block for anyone else is invisible to it.
+match_passwords() { # file in-match depth
+  local file="$1" in="$2" depth="$3" line n=0 key rest w f
+  { [ "$depth" -le 16 ] && [ -r "$file" ]; } || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1)); line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*([A-Za-z]+)([[:space:]]*=[[:space:]]*|[[:space:]]+)(.*)$ ]] || continue
+    key="${BASH_REMATCH[1],,}"; rest="${BASH_REMATCH[3]//\"/}"
+    case "$key" in
+      match) in=1 ;;
+      include)
+        for w in $rest; do
+          case "$w" in '#'*) break ;; /*) ;; *) w="/etc/ssh/$w" ;; esac
+          for f in $w; do if [ -f "$f" ]; then match_passwords "$f" "$in" $((depth + 1)); fi; done
+        done ;;
+      passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication)
+        read -r w _ <<<"$rest"
+        if [ "$in" = 1 ] && [ "${w,,}" = yes ]; then echo "$file:$n"; fi ;;
+    esac
+  done < "$file"
+  return 0
+}
+
 # Every port sshd listens on. The ufw "OpenSSH" profile means port 22, and a
-# host with sshd elsewhere was locked out the moment the firewall came up. A
-# socket-activated sshd (Ubuntu 24.04+) listens where ssh.socket says, which
-# normally matches its config but is what actually decides.
+# host with sshd elsewhere was locked out the moment the firewall came up.
+# listenaddress, not port: `ListenAddress 0.0.0.0:2222` leaves "port 22" in
+# sshd -T while nothing listens there, and the firewall blocked 2222
+# (LytronHQ/ops#122). A socket-activated sshd (Ubuntu 24.04+) listens where
+# ssh.socket says, which normally matches its config but is what decides.
 ssh_ports() {
   {
-    sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'
+    sshd -T 2>/dev/null | awk '
+      $1 == "listenaddress" && $2 ~ /:[0-9]+$/ { sub(/.*:/, "", $2); print $2; n++ }
+      $1 == "port" { port[++p] = $2 }
+      END { if (!n) for (i = 1; i <= p; i++) print port[i] }'
     # Only when it is active: Debian ships ssh.socket disabled, still saying
     # port 22, and counting it opened 22 on a host whose sshd was on 2222.
     if systemctl is-active --quiet ssh.socket 2>/dev/null; then
-      systemctl show -p Listen ssh.socket | grep -oE ':[0-9]+ ' | tr -d ': '
+      systemctl show -p Listen ssh.socket | { grep -oE ':[0-9]+ ' || true; } | tr -d ': '
     fi
   } | sort -un
 }
+
+# Everything but the updates step asks sshd what it does. sshd refuses even that
+# without its privilege separation directory, which its service creates — so
+# with a socket-activated sshd nobody has connected to yet, it is missing. The
+# run used to end right there without a word.
+if ! { skipped firewall && skipped fail2ban && skipped ssh; }; then
+  command -v sshd >/dev/null || die "sshd is not installed, and firewall, fail2ban and ssh are about it. Nothing was changed."
+  [ -d /run/sshd ] || mkdir -m 0755 /run/sshd || die "cannot create /run/sshd, which sshd needs"
+  out="$(sshd -T 2>&1 >/dev/null)" || die "sshd cannot read its own configuration, so what it does is unknown. Nothing was changed. It says: $out"
+fi
 
 say "packages"
 # python3-systemd lets fail2ban read journald, below.
@@ -231,29 +334,50 @@ if ! skipped firewall; then
   done
 
   for p in $ports; do
-    ufw allow "$p/tcp" >/dev/null
+    quietly "ufw allow $p/tcp" ufw allow "$p/tcp"
     say "firewall: allow SSH on $p/tcp"
   done
   for r in "${rules[@]}"; do
     read -r src port proto <<<"$r"
-    ufw allow from "$src" to any port "$port" proto "$proto" >/dev/null
+    quietly "ufw allow from $src" ufw allow from "$src" to any port "$port" proto "$proto"
     say "firewall: allow $src -> $port/$proto"
   done
 
-  ufw --force default deny incoming >/dev/null
-  ufw --force default allow outgoing >/dev/null
-  ufw --force enable >/dev/null
-  say "firewall: on, everything else inbound denied"
+  quietly "ufw default deny incoming" ufw --force default deny incoming
+  quietly "ufw default allow outgoing" ufw --force default allow outgoing
+  quietly "ufw enable" ufw --force enable
+  # ufw can exit 0 and leave nothing filtering. Read it back.
+  status="$(ufw status verbose 2>&1 || true)"
+  if ! grep -q '^Status: active' <<<"$status"; then
+    warn "the firewall is NOT active after ufw enable: $(head -1 <<<"$status")"
+  elif ! grep -q 'deny (incoming)' <<<"$status"; then
+    warn "the firewall is on but does not deny inbound by default (ufw status verbose)"
+  else
+    say "firewall: on, inbound denied by default"
+  fi
 fi
 
 if ! skipped updates; then
   say "automatic security updates"
   cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Enable "1";
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
   systemctl enable --now unattended-upgrades >/dev/null 2>&1 || true
   systemctl is-active --quiet unattended-upgrades || warn "unattended-upgrades is not running (systemctl status unattended-upgrades)"
+  # That service only finishes upgrades at shutdown. What starts them is these
+  # two timers, and what they do is up to APT::Periodic, where a file sorting
+  # after ours wins. Either can be off while the service says "active".
+  for t in apt-daily.timer apt-daily-upgrade.timer; do
+    systemctl enable --now "$t" >/dev/null 2>&1 || true
+    { systemctl is-active --quiet "$t" && systemctl is-enabled --quiet "$t"; } 2>/dev/null \
+      || warn "$t is not running, so updates never start (systemctl status $t)"
+  done
+  for k in Enable Update-Package-Lists Unattended-Upgrade; do
+    periodic="$(apt-config dump --format '%v%n' "APT::Periodic::$k" 2>/dev/null || true)"
+    case "$periodic" in ''|0) warn "APT::Periodic::$k is '${periodic:-unset}' in effect, so automatic updates are off; a file in /etc/apt/apt.conf.d after 20auto-upgrades overrides it" ;; esac
+  done
 fi
 
 if ! skipped fail2ban; then
@@ -284,35 +408,70 @@ EOF
 fi
 
 if ! skipped ssh; then
-  if ! has_authorized_key; then
+  if ! key_login_works; then
     # The session running this would survive, and the next login would not. A
     # VPS handed over as root + password is exactly this case.
-    warn "SSH: NOT disabling password login — '$operator' has no authorised SSH key, so the next login would be refused. Add one (ssh-copy-id) and run this again, or pass --login-user <user> if you log in as a different user who has one."
+    warn "SSH: NOT disabling password login — $why"
   else
     say "SSH: key-only (password auth off)"
     dropin="/etc/ssh/sshd_config.d/10-${ssh_tag}.conf"
     mkdir -p /etc/ssh/sshd_config.d
-    cat >"$dropin" <<'EOF'
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-ChallengeResponseAuthentication no
-PermitRootLogin prohibit-password
-EOF
+    # An earlier run's drop-in is set aside, not overwritten: it is what goes
+    # back if sshd rejects the new one, however this run ends. The name does
+    # not end in .conf, so sshd does not read it.
+    backup=""
+    restore_dropin() { if [ -n "$backup" ]; then mv -f -- "$backup" "$dropin"; backup=""; fi; }
+    if [ -e "$dropin" ]; then
+      backup="$(mktemp /etc/ssh/sshd_config.d/.ops-previous.XXXXXX)"
+      trap restore_dropin EXIT
+      mv -f -- "$dropin" "$backup"
+    fi
+    # Root login is tightened only from "yes". Ours is read first and the first
+    # value wins, so writing it always turned a stricter "no" further down into
+    # prohibit-password. Asked with our own file out of the way.
+    root_login="$(sshd_global permitrootlogin)" || die "SSH: sshd cannot read its configuration; nothing changed there"
+    {
+      echo "PasswordAuthentication no"
+      echo "KbdInteractiveAuthentication no"
+      echo "ChallengeResponseAuthentication no"
+      if [ "$root_login" = yes ]; then echo "PermitRootLogin prohibit-password"; fi
+    } >"$dropin"
     # Validate BEFORE reloading, and undo rather than leave a host that refuses
     # every login. Reload, never restart: a restart would drop this session.
     if out="$(sshd -t 2>&1)"; then
-      systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+      if [ -n "$backup" ]; then rm -f -- "$backup"; backup=""; fi
+      # Until sshd reloads, it goes on with the old settings, whatever -T says.
+      reloaded=""
+      for u in ssh sshd; do
+        systemctl is-active --quiet "$u" 2>/dev/null || continue
+        reloaded=no
+        if out="$(systemctl reload "$u" 2>&1)" && systemctl is-active --quiet "$u"; then reloaded=yes; fi
+        break
+      done
+      # Socket-activated and not started yet: it reads the new file when it is.
+      if [ -z "$reloaded" ] && systemctl is-active --quiet ssh.socket 2>/dev/null; then reloaded=yes; fi
+      if [ "$reloaded" != yes ]; then
+        warn "SSH: sshd did not reload, so it still runs with the old settings: ${out:-no running ssh or sshd service found}"
+      fi
       # sshd keeps the FIRST value it reads, so any file sorting before ours
       # that says "yes" wins, and writing ours changed nothing. Check what sshd
       # will actually do instead of trusting that the file was written.
-      eff="$(sshd_as | awk '$1 == "passwordauthentication" || $1 == "kbdinteractiveauthentication" {print $2}' | sort -u)"
-      if [ "$eff" != "no" ]; then
+      if password_login; then
         warn "SSH: password login is STILL ON — a setting read before $dropin overrides it. sshd keeps the first value it finds; look at:"
         grep -lsiE '^[[:space:]]*(PasswordAuthentication|KbdInteractiveAuthentication)[[:space:]]+yes' \
           /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf | sed 's/^/     /' >&2 || true
       fi
+      if [ "$(sshd_global permitrootlogin)" = yes ]; then
+        warn "SSH: root login with a password is still allowed — a PermitRootLogin yes read before $dropin overrides it"
+      fi
+      blocks="$(match_passwords /etc/ssh/sshd_config 0 0)"
+      if [ -n "$blocks" ]; then
+        warn "SSH: password login is STILL ON for some logins — a Match block turns it on, and a Match block overrides $dropin:"
+        sed 's/^/     /' <<<"$blocks" >&2
+      fi
     else
-      rm -f "$dropin"
+      rm -f -- "$dropin"
+      restore_dropin
       warn "SSH: sshd rejected the config, change reverted, auth left untouched: $out"
     fi
   fi
@@ -321,18 +480,23 @@ fi
 # What the host looks like now, read back from the system rather than echoed
 # from what this script meant to do.
 summary() {
-  local pw
+  local pw=off blocks
   echo "--- [harden] this host now"
   if ufw status 2>/dev/null | grep -q '^Status: active'; then
     echo "firewall   on, inbound allowed only to:"
     ufw status | awk '/ALLOW/ {printf "             %s\n", $0}'
+    if command -v docker >/dev/null 2>&1; then
+      echo "             and any port Docker publishes: Docker's own rules come before ufw's"
+    fi
   else
     echo "firewall   OFF"
   fi
   echo "updates    unattended-upgrades $(systemctl is-active unattended-upgrades 2>/dev/null || true)"
   echo "fail2ban   $(systemctl is-active fail2ban 2>/dev/null || true)"
-  pw="$(sshd_as | awk '$1 == "passwordauthentication" {print $2}')"
-  echo "ssh        password login $([ "$pw" = "no" ] && echo off || echo ON)"
+  blocks="$(match_passwords /etc/ssh/sshd_config 0 0 | paste -sd' ' -)"
+  if password_login; then pw=ON; elif [ -n "$blocks" ]; then pw="ON for some logins (Match block: $blocks)"; fi
+  if [ "$pw" = off ] && [ "${reloaded:-yes}" != yes ]; then pw="off in the config, but sshd has not reloaded it"; fi
+  echo "ssh        password login $pw"
 }
 summary
 
@@ -368,9 +532,12 @@ Categories (all run unless --only or --skip says otherwise):
                  sockets or the X11 directories
   journal        the systemd journal above --journal-max, via journalctl
                  --vacuum-size
-  rotated-logs   compressed or numbered logs in /var/log older than 30 days
+  rotated-logs   logs in /var/log as logrotate names them (x.1, x.2.gz,
+                 x-20260131.gz, x.old), older than 30 days; not other
+                 numbered files, such as MySQL's binary logs
   crash-dumps    /var/crash and systemd coredumps older than 7 days
-  thumbnails     each user's ~/.cache/thumbnails, regenerated on demand
+  thumbnails     each user's ~/.cache/thumbnails, regenerated on demand;
+                 not where a symlink leads
 
 Opt-in categories, run only when named with --include (or --only):
   docker         dangling images and the build cache — never tagged images,
@@ -404,7 +571,8 @@ except HOME (whose thumbnails, when not root):
 
 The cleaning is done by each package manager's own tool where there is one:
 it knows what is in use. What was freed is measured, not assumed: each
-category is sized again afterwards.
+category is sized again afterwards. Exits 1 when a category could not be sized
+or cleaned, a file that could not be deleted included.
 HELP_END
 }
 
@@ -445,6 +613,14 @@ for c in "${ONLY[@]}" "${SKIP[@]}" "${INCLUDE[@]}"; do
 done
 [ -z "$ROOT" ] || [ -d "$ROOT" ] || die "--root: $ROOT is not a directory"
 IS_ROOT=0; [ "$(id -u)" = 0 ] && IS_ROOT=1
+# A directory of the system being cleaned, reached without a symlink. Under
+# --root a link such as var/log -> /var/log leads out, to THIS machine. Without
+# --root these paths are root's own, and a link there is how it was set up.
+plain_dir() { # path under the root
+  [ -d "$ROOT/$1" ] || return 1
+  [ -n "$ROOT" ] || return 0
+  [ "$(realpath -e -- "$ROOT/$1")" = "$(realpath -e -- "$ROOT")/$1" ]
+}
 # Without root, --apply cleans what needs none and leaves the rest, saying so —
 # as server.ps1 cleanup does on Windows.
 NOROOT_APPLY=0
@@ -481,6 +657,7 @@ selected() {
 # So every step checks its own result, `|| return 1`, instead of relying on it.
 
 # Sum of sizes and count from a NUL-separated list of files.
+sum_sizes() { awk '{ b += $1; n++ } END { printf "%d %d\n", b, n }'; } # one size a line
 sum_files() { xargs -0 -r stat -c %s -- 2>/dev/null | awk '{ b += $1; n++ } END { printf "%d %d\n", b, n }'; }
 bytes_of() { # 500M -> bytes
   local n="${1%[KMG]}"
@@ -489,18 +666,24 @@ bytes_of() { # 500M -> bytes
 
 # --- package-cache --------------------------------------------------------------
 
+# archives too: a link there takes apt-get clean out of --root just the same.
+apt_cache() { plain_dir var/cache/apt && { [ ! -e "$ROOT/var/cache/apt/archives" ] || plain_dir var/cache/apt/archives; }; }
+dnf_cache() { plain_dir var/cache/dnf || plain_dir var/cache/libdnf5; }
+pacman_cache() { plain_dir var/cache/pacman/pkg; }
 apt_cache_files() {
+  apt_cache || return 0
   find "$ROOT/var/cache/apt" -xdev \( -path "$ROOT/var/cache/apt/archives/*.deb" -o \
     -path "$ROOT/var/cache/apt/archives/partial/*" -o -name '*.bin' \) -type f -print0 2>/dev/null || true
 }
 dnf_cache_files() {
+  dnf_cache || return 0
   find "$ROOT/var/cache/dnf" "$ROOT/var/cache/libdnf5" -xdev -type f -name '*.rpm' -print0 2>/dev/null || true
 }
 # pacman -Sc keeps the version of each package that is installed and removes
 # the rest; sized by the same rule, read from the local database.
 pacman_cache_files() {
   local cache="$ROOT/var/cache/pacman/pkg" f base rest arch rel ver name
-  [ -d "$cache" ] || return 0
+  pacman_cache || return 0
   for f in "$cache"/*.pkg.tar.*; do
     [ -f "$f" ] || continue
     case "$f" in *.sig) continue ;; esac
@@ -520,19 +703,19 @@ size_package_cache() {
 }
 how_package_cache() {
   local h=()
-  [ -d "$ROOT/var/cache/apt" ] && h+=("apt-get clean")
-  { [ -d "$ROOT/var/cache/dnf" ] || [ -d "$ROOT/var/cache/libdnf5" ]; } && h+=("dnf clean packages")
-  [ -d "$ROOT/var/cache/pacman/pkg" ] && h+=("pacman -Sc")
+  apt_cache && h+=("apt-get clean")
+  dnf_cache && h+=("dnf clean packages")
+  pacman_cache && h+=("pacman -Sc")
   local IFS=,; echo "${h[*]:-no package manager cache}"
 }
 clean_package_cache() {
-  if [ -d "$ROOT/var/cache/apt" ] && command -v apt-get >/dev/null 2>&1; then
+  if apt_cache && command -v apt-get >/dev/null 2>&1; then
     if [ -n "$ROOT" ]; then apt-get -o "Dir=$ROOT/" clean || return 1; else apt-get clean || return 1; fi
   fi
-  if { [ -d "$ROOT/var/cache/dnf" ] || [ -d "$ROOT/var/cache/libdnf5" ]; } && command -v dnf >/dev/null 2>&1; then
+  if dnf_cache && command -v dnf >/dev/null 2>&1; then
     dnf ${ROOT:+--installroot "$ROOT"} -q clean packages >/dev/null || return 1
   fi
-  if [ -d "$ROOT/var/cache/pacman/pkg" ] && command -v pacman >/dev/null 2>&1; then
+  if pacman_cache && command -v pacman >/dev/null 2>&1; then
     pacman ${ROOT:+--root "$ROOT" --cachedir "$ROOT/var/cache/pacman/pkg"} -Sc --noconfirm >/dev/null || return 1
   fi
 }
@@ -541,37 +724,56 @@ clean_package_cache() {
 
 # Untouched by every measure systemd-tmpfiles uses — modified, accessed, and
 # changed — and never inside what belongs to a running service or a session.
-# The *_files functions print the files NUL-separated, or, given find actions
+# The *_files functions print each file's size, or, given find actions
 # (the clean_* functions pass $DELETE), run those instead. Removing by a path
 # printed earlier re-resolved every directory in it, so a user who swapped one
 # of their own directories for a symlink in between redirected root's unlink
 # to another directory (LytronHQ/ops#103). -execdir runs rm inside the
 # directory find itself walked, on ./name, so nothing is resolved again.
-DELETE=(-execdir rm -f -- {} +)
+# rm's errors go to stdout because find's own go nowhere: a file vanishing
+# mid-walk is normal, a file that would not go is a failure to report.
+DELETE=(-execdir sh -c 'rm -f -- "$@" 2>&1' sh {} +)
+# Run a *_files function to delete; anything printed is a delete that failed.
+delete_with() {
+  local out; out="$("$1" "${DELETE[@]}")"
+  [ -z "$out" ] || { echo "$out"; return 1; }
+}
 temp_files() {
-  local d act=(-print0); [ $# -eq 0 ] || act=("$@")
-  for d in "$ROOT/tmp" "$ROOT/var/tmp"; do
-    [ -d "$d" ] || continue
-    find "$d" -xdev -mindepth 1 \
+  local d act=(-printf '%s\n'); [ $# -eq 0 ] || act=("$@")
+  for d in tmp var/tmp; do
+    plain_dir "$d" || continue
+    find "$ROOT/$d" -xdev -mindepth 1 \
       \( -name 'systemd-private-*' -o -name 'snap-private-tmp' -o -name '.X11-unix' -o -name '.ICE-unix' \
          -o -name '.XIM-unix' -o -name '.font-unix' -o -name '.Test-unix' \) -prune -o \
       -type f "${TEMP_OLD[@]}" "${act[@]}" 2>/dev/null || true
   done
 }
-size_temp() { temp_files | sum_files; }
+size_temp() { temp_files | sum_sizes; }
 how_temp() { [ "$TEMP_AGE" = 0 ] && echo "any age" || echo "untouched for ${TEMP_AGE}+ days"; }
 clean_temp() {
   # Directories old enough to go once empty — listed BEFORE their files are
   # removed, because removing a file makes its directory new again, and then
-  # it stayed behind. Deepest first, and rmdir only ever removes an empty one.
-  local d dirs
-  dirs="$(for d in "$ROOT/tmp" "$ROOT/var/tmp"; do
-    [ -d "$d" ] || continue
-    find "$d" -xdev -mindepth 1 \( -name 'systemd-private-*' -o -name 'snap-private-tmp' -o -name '.*-unix' \) -prune -o \
-      -type d "${TEMP_OLD[@]:0:2}" -print 2>/dev/null || true
-  done | awk '{ print length($0) "\t" $0 }' | sort -rn | cut -f2-)"
-  temp_files "${DELETE[@]}"
-  while IFS= read -r d; do [ -n "$d" ] && rmdir -- "$d" 2>/dev/null || true; done <<<"$dirs"
+  # it stayed behind. Listed by device and inode, not by name: a newline in a
+  # name made two paths of one, and rmdir acted on the second, outside /tmp
+  # (LytronHQ/ops#123). find walks again, deepest first, and rmdir runs inside
+  # the directory it is in, on ./name; it only ever removes an empty one.
+  # The list is an unlinked file: in /tmp, --older-than 0 would delete it.
+  local d list rc=0
+  list="$(mktemp)" || return 1
+  { rm -f -- "$list"
+    for d in tmp var/tmp; do
+      plain_dir "$d" || continue
+      find "$ROOT/$d" -xdev -mindepth 1 \( -name 'systemd-private-*' -o -name 'snap-private-tmp' -o -name '.*-unix' \) -prune -o \
+        -type d "${TEMP_OLD[@]:0:2}" -printf '%D:%i\n' 2>/dev/null >&9 || true
+    done
+    delete_with temp_files || rc=1
+    for d in tmp var/tmp; do
+      plain_dir "$d" || continue
+      find "$ROOT/$d" -xdev -mindepth 1 -depth -type d -empty -execdir sh -c \
+        'grep -qxF -- "$(stat -c %d:%i -- "$1")" /proc/self/fd/9 && rmdir -- "$1"' sh {} \; >/dev/null 2>&1 || true
+    done
+  } 9<>"$list"
+  return "$rc"
 }
 
 # --- journal ------------------------------------------------------------------
@@ -583,6 +785,7 @@ journal_dir() {
 }
 journal_usage() { # bytes the journal takes
   local d; d="$(journal_dir)"
+  [ -z "$ROOT" ] || plain_dir var/log/journal || { echo 0; return; }
   [ -d "$d" ] && command -v journalctl >/dev/null 2>&1 || { echo 0; return; }
   local out
   out="$(journalctl -D "$d" --disk-usage 2>/dev/null | sed -n 's/.*take up \([0-9.]*[BKMGT]\?\).*/\1/p')"
@@ -608,55 +811,72 @@ how_journal() { echo "kept to $JMAX (journalctl --vacuum-size)"; }
 clean_journal() {
   local d; d="$(journal_dir)"
   [ -d "$d" ] || return 0
+  [ -z "$ROOT" ] || plain_dir var/log/journal || return 0
   journalctl -D "$d" --vacuum-size="$JMAX" >/dev/null 2>&1 || return 1
 }
 
 # --- rotated-logs -------------------------------------------------------------
 
 rotated_files() {
-  local act=(-print0); [ $# -eq 0 ] || act=("$@")
-  [ -d "$ROOT/var/log" ] || return 0
+  local act=(-printf '%s\n'); [ $# -eq 0 ] || act=("$@")
+  plain_dir var/log || return 0
+  # Only names logrotate gives: a rotation number of up to three digits, or a
+  # date. "Any number" also took mysql-bin.000001 — a MySQL or MariaDB binary
+  # log, needed for replication and recovery (LytronHQ/ops#123) — and "any .gz"
+  # took whatever else someone keeps compressed in there.
   # Unreadable directories are expected without root, which is said once up
   # front; they must not make a category look failed. Hence || true on finds.
-  find "$ROOT/var/log" -xdev -path "$ROOT/var/log/journal" -prune -o -type f \
-    \( -name '*.gz' -o -name '*.xz' -o -name '*.bz2' -o -name '*.zst' -o -name '*.old' -o -regex '.*\.[0-9]+' \) \
+  find "$ROOT/var/log" -xdev -regextype posix-extended -path "$ROOT/var/log/journal" -prune -o -type f \
+    \( -regex '.*\.(0|[1-9][0-9]{0,2})(\.(gz|xz|bz2|zst))?' -o -regex '.*-[0-9]{8,10}(\.log)?\.(gz|xz|bz2|zst)' \
+       -o -regex '.*\.old(\.(gz|xz|bz2|zst))?' \) \
     "${LOG_OLD[@]}" "${act[@]}" 2>/dev/null || true
 }
-size_rotated_logs() { rotated_files | sum_files; }
+size_rotated_logs() { rotated_files | sum_sizes; }
 how_rotated_logs() { [ "$LOG_AGE" = 0 ] && echo "any age" || echo "older than $LOG_AGE days"; }
-clean_rotated_logs() { rotated_files "${DELETE[@]}"; }
+clean_rotated_logs() { delete_with rotated_files; }
 
 # --- crash-dumps --------------------------------------------------------------
 
 dump_files() {
-  local d act=(-print0); [ $# -eq 0 ] || act=("$@")
-  for d in "$ROOT/var/crash" "$ROOT/var/lib/systemd/coredump"; do
-    [ -d "$d" ] || continue
-    find "$d" -xdev -mindepth 1 -type f "${DUMP_OLD[@]}" "${act[@]}" 2>/dev/null || true
+  local d act=(-printf '%s\n'); [ $# -eq 0 ] || act=("$@")
+  for d in var/crash var/lib/systemd/coredump; do
+    plain_dir "$d" || continue
+    find "$ROOT/$d" -xdev -mindepth 1 -type f "${DUMP_OLD[@]}" "${act[@]}" 2>/dev/null || true
   done
 }
-size_crash_dumps() { dump_files | sum_files; }
+size_crash_dumps() { dump_files | sum_sizes; }
 how_crash_dumps() { [ "$DUMP_AGE" = 0 ] && echo "any age" || echo "older than $DUMP_AGE days"; }
-clean_crash_dumps() { dump_files "${DELETE[@]}"; }
+clean_crash_dumps() { delete_with dump_files; }
 
 # --- thumbnails ---------------------------------------------------------------
 
-thumbnail_dirs() {
+# The home directories to look in, NUL-separated.
+thumbnail_homes() {
+  local d
   if [ "$IS_ROOT" = 1 ] || [ -n "$ROOT" ]; then
-    local d
-    for d in "$ROOT"/home/*/.cache/thumbnails "$ROOT/root/.cache/thumbnails"; do [ -d "$d" ] && echo "$d"; done
-  else
-    [ -d "$HOME/.cache/thumbnails" ] && echo "$HOME/.cache/thumbnails"
+    for d in "$ROOT"/home/* "$ROOT/root"; do
+      if plain_dir "${d#"$ROOT/"}" && [ ! -L "$d" ]; then printf '%s\0' "$d"; fi
+    done
+  elif [ -d "$HOME" ]; then
+    printf '%s\0' "$HOME"
   fi
   return 0
 }
+# find starts at the home, which its owner cannot replace, and walks down to
+# .cache/thumbnails itself, because it never follows a symlink it meets. Started
+# at .cache/thumbnails, it was already past a .cache linked to someone else's
+# directory, and root deleted the thumbnails there (LytronHQ/ops#123).
 thumbnail_files() {
-  local d act=(-print0); [ $# -eq 0 ] || act=("$@")
-  while read -r d; do find "$d" -xdev -type f "${act[@]}" 2>/dev/null || true; done < <(thumbnail_dirs)
+  local h act=(-printf '%s\n'); [ $# -eq 0 ] || act=("$@")
+  while IFS= read -r -d '' h; do
+    (cd -- "$h" 2>/dev/null && find . -xdev -regextype posix-extended \
+      -type d ! -regex '\.(/\.cache(/thumbnails(/.*)?)?)?' -prune -o \
+      -type f -path './.cache/thumbnails/*' "${act[@]}" 2>/dev/null) || true
+  done < <(thumbnail_homes)
 }
-size_thumbnails() { thumbnail_files | sum_files; }
+size_thumbnails() { thumbnail_files | sum_sizes; }
 how_thumbnails() { echo "regenerated on demand"; }
-clean_thumbnails() { thumbnail_files "${DELETE[@]}"; }
+clean_thumbnails() { delete_with thumbnail_files; }
 
 # --- docker (opt-in) ------------------------------------------------------------
 
@@ -782,6 +1002,21 @@ clean_snap_revisions() {
 
 [ "$IS_ROOT" = 1 ] || [ -n "$ROOT" ] || note "not root: some files cannot be read, so sizes may be incomplete"
 FAILED="" RESULTS="" LEFT=""
+# A place that was refused is a place that was not cleaned: named, and exit 1.
+refuse_linked() { # category path…
+  local c="$1" p; shift
+  selected "$c" || return 0
+  for p in "$@"; do
+    if [ -d "$ROOT/$p" ] && ! plain_dir "$p"; then
+      note "$c: $ROOT/$p is reached through a symlink, which may lead out of --root; left alone"; FAILED+=" $c"
+    fi
+  done
+}
+refuse_linked package-cache var/cache/apt var/cache/apt/archives var/cache/dnf var/cache/libdnf5 var/cache/pacman/pkg
+refuse_linked temp tmp var/tmp
+refuse_linked journal var/log/journal
+refuse_linked rotated-logs var/log
+refuse_linked crash-dumps var/crash var/lib/systemd/coredump
 for c in $ALL $OPTIN; do
   selected "$c" || continue
   fn="${c//-/_}"
@@ -1066,7 +1301,9 @@ collect_snap() {
 collect_flatpak() {
   [ -z "$ROOT" ] || return 0            # flatpak answers for the running system only
   command -v flatpak >/dev/null 2>&1 || return 0
-  local kind
+  # Both listings, and a failure of either is a failure: only the last one's
+  # counted, and a list without the applications was saved as complete.
+  local kind rc=0
   for kind in app runtime; do
     flatpak list --"$kind" --columns=application,version,branch,arch,origin,installation,size,name 2>/dev/null |
     awk -F'\t' -v OFS='\t' -v explicit="$([ "$kind" = app ] && echo yes || echo no)" '
@@ -1082,8 +1319,9 @@ collect_flatpak() {
         id = (explicit == "no" && $3 != "") ? $1 "//" $3 : $1
         print id, (v == "" ? "-" : v), "flatpak", ($4 == "" ? "-" : $4), kb($7), "-", explicit,
               $5 " (" $6 ")", "-", ($8 == "" ? "-" : $8)
-      }'
+      }' || rc=1
   done
+  return "$rc"
 }
 
 collect_manual() {
