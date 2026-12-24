@@ -55,7 +55,7 @@ Options — every input is one; nothing is read from the environment:
   --vars <file>              non-secret KEY=value lines, read first; # starts
                              a comment. For settings that belong in git.
   --out <file>               write here, mode 0600, instead of stdout. Written
-                             whole or not at all.
+                             whole or not at all. A directory is refused.
   --server-url <url>         bitwarden: a self-hosted server
   --attempts <n>             tries per project before giving up (default 3).
                              A read can fail transiently (bitwarden: a rerun
@@ -110,6 +110,11 @@ esac
 [ "${#PROJECTS[@]}" -gt 0 ] || die "--project is required (the Secrets Manager project id)"
 [ -n "$TOKEN_FILE" ] || die "--access-token-file is required (a file, or - for stdin)"
 [ -z "$VARS" ] || [ -r "$VARS" ] || die "--vars: cannot read $VARS"
+# Checked before any secret is read. Given a directory, mv put the file of
+# secrets inside it under a temporary name and the run reported success
+# (LytronHQ/ops#126).
+[[ ! -d "$OUT" && "$OUT" != */ ]] || die "--out: $OUT is a directory, not a file"
+[ -z "$OUT" ] || [ -d "$(dirname "$OUT")" ] || die "--out: the directory $(dirname "$OUT") does not exist"
 [[ "$ATTEMPTS" =~ ^[1-9][0-9]*$ ]] || die "--attempts must be a whole number of at least 1"
 [[ "$RETRY_WAIT" =~ ^[0-9]+$ ]] || die "--retry-wait must be a whole number of seconds"
 
@@ -158,12 +163,19 @@ fi
 # same run passed minutes later. bws prints "Error:" on its first line and the
 # reason on the next ones, so the message keeps all of it, on one line; showing
 # only the first line hid every reason (LytronHQ/ops#93).
-read_project() { # project-id -> its JSON on stdout
-  local id="$1" try out wait="$RETRY_WAIT"
+#
+# stdout and stderr are kept apart: merged, a warning beside a successful read
+# made the JSON unreadable, and the error for that printed the start of the
+# secrets (LytronHQ/ops#126). Only what bws wrote to stderr is ever shown.
+read_project() ( # project-id -> its JSON on stdout. A subshell, for its own trap
+  id="$1" wait="$RETRY_WAIT"
+  errors="$(mktemp)"
+  trap 'rm -f "$errors"' EXIT
   for try in $(seq 1 "$ATTEMPTS"); do
-    if out="$(bws_list "$id" 2>&1)"; then
+    if out="$(bws_list "$id" 2>"$errors")"; then
+      cat "$errors" >&2
       printf '%s' "$out"
-      return 0
+      exit 0
     fi
     if [ "$try" -lt "$ATTEMPTS" ]; then
       echo "secrets: reading project $id failed (try $try of $ATTEMPTS), retrying in ${wait}s" >&2
@@ -171,12 +183,14 @@ read_project() { # project-id -> its JSON on stdout
       wait=$((wait * 2))
     fi
   done
-  die "bws could not read project $id after $ATTEMPTS tries — wrong access token, no access to that project, a wrong id, or the service failing: $(tr -s '[:space:]' ' ' <<<"$out" | head -c 600)"
-}
+  die "bws could not read project $id after $ATTEMPTS tries — wrong access token, no access to that project, a wrong id, or the service failing: $(tr -s '[:space:]' ' ' <"$errors" | head -c 600)"
+)
 
 for id in "${PROJECTS[@]}"; do
   out="$(read_project "$id")"
-  jq -e 'type == "array"' >/dev/null 2>&1 <<<"$out" || die "bws returned something unexpected for project $id: $(head -c 200 <<<"$out")"
+  # Never show what it returned: it is the secrets.
+  jq -e 'type == "array" and all(.[]; type == "object" and (.key | type) == "string" and (.value | type) == "string")' >/dev/null 2>&1 <<<"$out" \
+    || die "bws returned something that is not a JSON list of secrets for project $id (${#out} characters, not shown: they may be secrets)"
   [ "$(jq 'length' <<<"$out")" -gt 0 ] || die "project $id returned no secrets — wrong project id?"
   # Both documents go in on stdin: as a --argjson value the project's secrets
   # sat in jq's argv, readable through /proc (LytronHQ/ops#97).

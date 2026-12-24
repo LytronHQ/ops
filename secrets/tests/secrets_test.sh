@@ -20,6 +20,9 @@
 #   8. a failed read is retried (--attempts, --retry-wait): a transient failure
 #      recovers; a lasting one fails after exactly --attempts tries, and the
 #      message carries bws's whole error, not only its "Error:" first line
+#   9. a warning beside a successful read is passed on and changes nothing; output
+#      that is not a list of secrets fails without being shown (LytronHQ/ops#126)
+#  10. --out refuses a directory, and one that does not exist, before any read
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -173,5 +176,32 @@ bad "429 Too Many Requests"          --access-token-file "$W/token" --project en
 echo 0 > "$W/bws/fail_next"
 bad "--attempts must be"             --access-token-file "$W/token" --project env --attempts 0
 bad "--retry-wait must be"           --access-token-file "$W/token" --project env --retry-wait soon
+
+echo "== a warning on stderr does not break a successful read, or show secrets =="
+echo 'warning: a new version of bws is available' > "$W/bws/warn"
+out="$(run --project env 2>"$W/warn.err")" || fail "a warning beside a good read failed the run: $(cat "$W/warn.err")"
+rm "$W/bws/warn"
+[ "$out" = "$(run --project env)" ] || fail "a warning changed the output: $out"
+grep -q 'a new version of bws' "$W/warn.err" || fail "the warning was swallowed"
+grep -q 'env-wins' "$W/warn.err" && fail "a secret was printed to stderr"
+
+echo "== output that is not a list of secrets is not shown =="
+printf 'notice: [{"key": "A", "value": "hunter2-in-the-output"}]' > "$W/bws/garbage.json"
+printf '["hunter2-in-the-output"]' > "$W/bws/strings.json"
+printf '[{"key": "A"}]' > "$W/bws/novalue.json"
+for p in garbage strings novalue; do
+  run --project "$p" >"$W/g.out" 2>&1 && fail "$p: accepted"
+  grep -q 'not a JSON list of secrets' "$W/g.out" || fail "$p: $(cat "$W/g.out")"
+  grep -q 'hunter2' "$W/g.out" && fail "$p: the error shows a secret"
+done
+
+echo "== --out refuses a directory before reading anything =="
+mkdir "$W/outdir"
+: > "$W/bws/argv.log"
+bad "is a directory"  --access-token-file "$W/token" --project env --out "$W/outdir"
+[ -z "$(ls -A "$W/outdir")" ] || fail "secrets were left inside the directory: $(ls -A "$W/outdir")"
+bad "does not exist"  --access-token-file "$W/token" --project env --out "$W/nonesuch/prod.env"
+bad "is a directory"  --access-token-file "$W/token" --project env --out "$W/newdir/"
+[ ! -s "$W/bws/argv.log" ] || fail "secrets were read before --out was checked"
 
 echo "PASS"
