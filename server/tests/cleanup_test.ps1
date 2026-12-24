@@ -191,7 +191,7 @@ try {
   $r = Invoke-Swap "$temp\a00000.tmp" "$work\outside"
   if (-not (Test-Path -LiteralPath "$work\outside\victim.conf")) { Fail 'a swapped-in junction redirected the delete outside TEMP' }
   if ($r.Code -ne 1 -or $r.Err -notlike '*replaced by a link while cleaning*') { Fail "the swap was not reported ($($r.Code)): $($r.Err)" }
-  [IO.Directory]::Delete("$temp\zz"); Remove-Item -LiteralPath "$work\zz-moved" -Recurse -Force
+  if ([IO.Directory]::Exists("$temp\zz")) { [IO.Directory]::Delete("$temp\zz") }; Remove-Item -LiteralPath "$work\zz-moved" -Recurse -Force
 
   'nor the removal of an empty folder'
   New-Item -ItemType Directory -Path "$temp\zz\empty" -Force | Out-Null
@@ -199,7 +199,7 @@ try {
   for ($i = 0; $i -lt 6000; $i++) { [void] [IO.Directory]::CreateDirectory(("$temp\a{0:d5}-a-longer-name" -f $i)) }
   $r = Invoke-Swap "$temp\a00000-a-longer-name" "$work\outside"
   if (-not (Test-Path -LiteralPath "$work\outside\empty")) { Fail 'a swapped-in junction redirected the removal of an empty folder' }
-  [IO.Directory]::Delete("$temp\zz"); Remove-Item -LiteralPath "$work\zz-moved" -Recurse -Force
+  if ([IO.Directory]::Exists("$temp\zz")) { [IO.Directory]::Delete("$temp\zz") }; Remove-Item -LiteralPath "$work\zz-moved" -Recurse -Force
 
   'a place that is itself a junction is named and fails the run'
   New-File "$work\elsewhere\precious.dmp" 10 400

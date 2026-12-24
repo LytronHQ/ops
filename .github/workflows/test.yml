@@ -61,6 +61,9 @@ jobs:
         run: |
           $engine = (Get-Process -Id $PID).Path
           "engine: $engine, PowerShell $($PSVersionTable.PSVersion) $($PSVersionTable.PSEdition)"
+          # GitHub sets Stop, and under it 5.1 ends the step at a suite's first
+          # line on stderr, hiding the rest of what failed.
+          $ErrorActionPreference = 'Continue'
           $failed = @()
           foreach ($t in Get-ChildItem -Recurse -Filter *_test.ps1) {
             $rel = Resolve-Path -Relative $t.FullName
