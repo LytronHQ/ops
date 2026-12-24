@@ -24,7 +24,7 @@ and `jq`, and a machine-account access token with read access to the projects.
 ## Get it
 
 ```sh
-./ops-get secrets.sh v5.0.0
+./ops-get secrets.sh v6.1.1
 ```
 
 ## Use it
@@ -65,7 +65,7 @@ unrelated `export` in your shell cannot redirect it.
 | `--project <id>` | required | a Secrets Manager project to read. Repeatable; later ones win |
 | `--access-token-file <path>` | required | a file holding the machine account's access token, or `-` for stdin. Never the token itself as a value: a command line is readable by every user through `ps`. It reaches `bws` in that process's environment, not its arguments |
 | `--vars <file>` | none | non-secret `KEY=value` lines, read first. Blank lines and `#` comments are skipped; the value is everything after the first `=`, taken literally |
-| `--out <file>` | stdout | write here instead, mode `0600`. Written to a temporary file beside it and moved into place, so a failed run leaves the previous file as it was |
+| `--out <file>` | stdout | write here instead, mode `0600`. Written to a temporary file beside it and moved into place, so a failed run leaves the previous file as it was. A directory is refused |
 | `--server-url <url>` | Bitwarden's cloud | `bitwarden`: a self-hosted server |
 | `--attempts <n>` | `3` | tries per project before giving up; a read can fail transiently and pass minutes later |
 | `--retry-wait <seconds>` | `3` | pause before the 2nd try, doubled before each later one |
@@ -80,6 +80,8 @@ unrelated `export` in your shell cannot redirect it.
   likely a wrong id), or a key that is not a valid shell variable name stops the
   run with the reason. A bad key would otherwise break whatever sources the file,
   somewhere far from here.
+- **Errors never show what was read.** Only what `bws` writes to stderr is passed
+  on: whole when a read fails, and as a warning when it succeeds.
 - **The token stays out of sight** of other users: never in an argument list,
   and the output file is `0600` from the moment it exists.
 
@@ -89,4 +91,5 @@ unrelated `export` in your shell cannot redirect it.
 for the CLI serving known projects: awkward values round-tripping through
 `source`, precedence, `--out` mode and an existing file surviving a failed run,
 the token by file and stdin and never in `bws`'s argv, the caller's `BWS_*`
-being ignored, and each failure case.
+being ignored, a warning beside a good read, output that must not be shown, a
+directory as `--out`, and each failure case.
