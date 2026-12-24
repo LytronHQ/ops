@@ -134,7 +134,10 @@ the stub recorded and what the script printed.
 - PowerShell suites are `*_test.ps1`. `./run-tests` runs them with `pwsh` when
   it is installed; CI runs them on Windows under both 5.1 and 7. A suite ends
   with an explicit `exit 0` — otherwise its exit code is whatever the last
-  deliberately failing command left behind.
+  deliberately failing command left behind. It sets `$ErrorActionPreference =
+  'Stop'` first: without it `powershell -File`, which CI uses on Windows, carries
+  on past an unknown command. `./run-tests` fails a suite that ends without an
+  exit code (#127).
 - A suite that does not apply to the platform it is on exits **77** and is
   reported as skipped, never as passed.
 - **Check that it can fail**: break the behaviour it guards and watch it go red.

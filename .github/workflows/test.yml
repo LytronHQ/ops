@@ -53,6 +53,29 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The step after this one trusts the exit code of -File. ./run-tests did the
+      # same with -Command and counted a suite that does not parse as passed
+      # (LytronHQ/ops#127), so check it on this engine first.
+      - name: Check a broken suite would fail
+        run: |
+          # Actions sets Stop, and 5.1 then throws on a child's redirected stderr.
+          $ErrorActionPreference = 'Continue'
+          $engine = (Get-Process -Id $PID).Path
+          $broken = @{
+            'does not parse'  = "function Broken {`n'never closed'"
+            'unknown command' = "`$ErrorActionPreference = 'Stop'`nGet-NoSuchCommand`nexit 0"
+          }
+          $bad = 0
+          foreach ($name in $broken.Keys) {
+            $file = Join-Path $env:RUNNER_TEMP 'broken.ps1'
+            Set-Content -Path $file -Value $broken[$name] -Encoding Ascii
+            & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file *> "$env:RUNNER_TEMP\broken.txt"
+            "{0}: exit {1}" -f $name, $LASTEXITCODE
+            if ($LASTEXITCODE -eq 0) { $bad++ }
+          }
+          if ($bad) { "$bad broken suites would have counted as passed"; exit 1 }
+          exit 0
+
       - name: Run the PowerShell suites
         run: |
           $engine = (Get-Process -Id $PID).Path
