@@ -14,7 +14,7 @@ no `virt-install`: it builds the domains with `virsh` directly.
 Like every module, with [`ops-get`](../README.md#ops-get):
 
 ```sh
-./ops-get vmlab.sh v6.1.1
+./ops-get vmlab.sh v7.0.0
 ```
 
 ## Use it

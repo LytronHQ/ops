@@ -12,7 +12,7 @@ worked.
 ## Get it
 
 ```sh
-./ops-get db.sh v6.1.1
+./ops-get db.sh v7.0.0
 ```
 
 ## Use it
