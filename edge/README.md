@@ -12,7 +12,7 @@ Cloudflare.
 ## Get it
 
 ```sh
-./ops-get edge.sh v6.1.1
+./ops-get edge.sh v7.0.0
 ```
 
 ```sh

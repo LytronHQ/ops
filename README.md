@@ -32,12 +32,12 @@ A fresh server has `curl` and little else. `ops-get` fetches one script from a
 pinned release and verifies it before it ever runs.
 
 ```sh
-curl -fsSL https://github.com/LytronHQ/ops/releases/download/v6.1.1/ops-get -o ops-get
+curl -fsSL https://github.com/LytronHQ/ops/releases/download/v7.0.0/ops-get -o ops-get
 echo "077e49c8a8853a08de1ded75dd546a9db503e0faa155d8b94b20a0a77896708d  ops-get" | sha256sum -c
 chmod +x ops-get
 
-./ops-get --list v6.1.1                    # what this version has
-./ops-get server.sh v6.1.1 ./server.sh
+./ops-get --list v7.0.0                    # what this version has
+./ops-get server.sh v7.0.0 ./server.sh
 sudo ./server.sh harden
 ```
 
@@ -57,11 +57,11 @@ Windows has, or PowerShell 7:
 
 ```powershell
 [Net.ServicePointManager]::SecurityProtocol = 'Tls12'   # Windows PowerShell 5.1 needs this for GitHub
-Invoke-WebRequest https://github.com/LytronHQ/ops/releases/download/v6.1.1/ops-get.ps1 -OutFile ops-get.ps1 -UseBasicParsing
+Invoke-WebRequest https://github.com/LytronHQ/ops/releases/download/v7.0.0/ops-get.ps1 -OutFile ops-get.ps1 -UseBasicParsing
 if ((Get-FileHash .\ops-get.ps1).Hash -ne 'CFF48D29D0F8A3FE35F68DC4B9628A49458208128E4BF80018672DB6C9355016') { throw 'ops-get.ps1 does not match' }
 
-powershell -ExecutionPolicy Bypass -File .\ops-get.ps1 -List v6.1.1
-powershell -ExecutionPolicy Bypass -File .\ops-get.ps1 server.ps1 v6.1.1
+powershell -ExecutionPolicy Bypass -File .\ops-get.ps1 -List v7.0.0
+powershell -ExecutionPolicy Bypass -File .\ops-get.ps1 server.ps1 v7.0.0
 ```
 
 `-ExecutionPolicy Bypass` because Windows blocks unsigned downloaded scripts by
@@ -79,7 +79,7 @@ ops-get --list <version>
 | Argument | Required | Meaning |
 |---|---|---|
 | `<script>` | yes | the asset filename, e.g. `server.sh`. No path — release assets are flat |
-| `<version>` | yes | the release to fetch the script from, e.g. `v6.1.1`; `6.1.1` means the same (an `ops-get` older than v5.0.1 needs the `v`). This is the script's version, not `ops-get`'s: any `ops-get` fetches from any release. There is deliberately no "latest" |
+| `<version>` | yes | the release to fetch the script from, e.g. `v7.0.0`; `7.0.0` means the same (an `ops-get` older than v5.0.1 needs the `v`). This is the script's version, not `ops-get`'s: any `ops-get` fetches from any release. There is deliberately no "latest" |
 | `[destination]` | no | where to write it. Default: `./<script>` |
 
 | Flag | Default | Meaning |
